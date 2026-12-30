@@ -303,17 +303,53 @@ def units_with_known_stock(state: SpiderState, suit: str) -> List[Interval]:
     return units
 
 
+def deal_suit_credit(state: SpiderState) -> int:
+    """How many future deal placements can be suit actions.
+
+    A dealt card joins, or completes a foundation, only when it lands
+    on the next higher rank of the same suit. The dealt card is the new
+    top, so a king can do neither: a completed run has the ace on top.
+    Cards in the same row are dealt together, and cards in a later row
+    are not on the tableau yet, so neither is a landing pad for this
+    row. Cards dealt on an earlier row are. One tableau card may be
+    counted for more than one row; that can only over-credit.
+    """
+
+    deals = stock_rows(state)
+    if deals <= 0:
+        return 0
+    supply: Counter = Counter()
+    for column in state.columns:
+        for card in list(column.face_down) + list(column.face_up):
+            supply[(card.suit, int(card.rank))] += 1
+    body = list(state.stock[-10 * deals :])
+    total = 0
+    for index in range(deals):
+        row = body[len(body) - 10 * (index + 1) : len(body) - 10 * index]
+        demand: Counter = Counter()
+        for card in row:
+            rank = int(card.rank)
+            if rank < 13:
+                demand[(card.suit, rank + 1)] += 1
+        for key, count in demand.items():
+            total += min(int(count), int(supply[key]))
+        for card in row:
+            supply[(card.suit, int(card.rank))] += 1
+    return int(total)
+
+
 def known_stock_assembly_detail(state: SpiderState) -> dict:
-    """Join actions still required after crediting every future deal card.
+    """Join actions still required after crediting deals that can join.
 
     A corrected-cost join lands on a card, so it is never a free
     whole-column move. One tableau action creates at most one join and
     at most one foundation, and the completing join may be that
-    foundation, so each suit still costs ``max(m, u - m)``. A deal can
-    do one such action per dealt card. Crediting every remaining stock
-    card is the kindest case. The extra is the paid tableau residue::
+    foundation, so each suit still costs ``max(m, u - m)``. A deal
+    performs such an action only when ``deal_suit_credit`` allows it.
+    Crediting every remaining stock card is the kindest case and is
+    kept as ``raw_extra_tableau``. The residue used for pruning is::
 
-        extra = max(0, sum(suit_lb) - dealt_stock_cards)
+        extra = max(0, sum(suit_lb) - deal_suit_credit)
 
     Incomplete material returns an inactive detail and must not prune.
     """
@@ -326,6 +362,8 @@ def known_stock_assembly_detail(state: SpiderState) -> dict:
         "defined": True,
         "join_actions": 0,
         "dealt_stock_cards": dealt,
+        "deal_suit_credit": 0,
+        "raw_extra_tableau": 0,
         "extra_tableau": 0,
         "by_suit": {},
         "copies_remaining": remaining,
@@ -348,12 +386,15 @@ def known_stock_assembly_detail(state: SpiderState) -> dict:
             defined = False
         total += lb
         by_suit[suit] = {"m": m, "u": u, "suit_lb": lb, "feasible": u is not None}
+    credit = deal_suit_credit(state)
     return {
         "active": True,
         "defined": defined,
         "join_actions": int(total),
         "dealt_stock_cards": dealt,
-        "extra_tableau": max(0, int(total) - dealt),
+        "deal_suit_credit": int(credit),
+        "raw_extra_tableau": max(0, int(total) - dealt),
+        "extra_tableau": max(0, int(total) - int(credit)),
         "by_suit": by_suit,
         "copies_remaining": remaining,
     }
@@ -364,8 +405,9 @@ def known_stock_remaining(state: SpiderState) -> int:
 
     The same deal can also reveal cards, so the reveal residue and the
     join residue share those deals. They are combined by max, then the
-    deals themselves are added. With an empty stock this is the existing
-    stock-empty assembly bound.
+    deals themselves are added. Deal credit counts only placements that
+    can land on an available same-suit target. With an empty stock this
+    is the existing stock-empty assembly bound.
     """
 
     from spider.planner.lower_bounds import compute_solution_lower_bound

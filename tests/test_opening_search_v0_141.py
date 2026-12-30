@@ -234,9 +234,10 @@ def test_opening_bound_stays_the_deal_figure():
     from spider.research_actions import opening_from_deal
 
     opening = opening_from_deal(ROOT / "deals" / "4925153.txt")
-    # Deal-and-reveal component stays 5. The proved known-stock residue
-    # raises the admissible remainder; raw assembly stays behind this guard.
-    assert admissible_remaining(opening) == 51
+    # Deal-and-reveal component stays 5. The known-stock residue, with
+    # deal credit limited to cards that can join, raises the remainder.
+    # Raw assembly stays behind this guard.
+    assert admissible_remaining(opening) == 61
     source = inspect.getsource(admissible_remaining)
     assert "stock_rows(state) == 0" in source
 

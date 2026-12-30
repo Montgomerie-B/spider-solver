@@ -84,7 +84,7 @@ def test_bound_stays_admissible_and_the_suffix_from_112_is_minimum():
         assert h <= 135 - g
         assert g == index
         if index == 0:
-            assert h == 51
+            assert h == 61
             assert stock_rows(state) == 5
         if step is not None:
             h_before, cost = step
@@ -101,7 +101,7 @@ def test_bound_stays_admissible_and_the_suffix_from_112_is_minimum():
     assert stock_empty == (58, 58, 59)
     assert blocked_119 == (66, 66, 54)
     assert proof_prune(66, 54, 119) is True
-    assert proof_prune(0, 51, 135) is False
+    assert proof_prune(0, 61, 135) is False
     assert tight_index == 112
     assert tight_g == 112
     assert tight_h == 23

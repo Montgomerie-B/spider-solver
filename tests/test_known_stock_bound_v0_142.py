@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from spider.assembly_lower_bound import (
+    deal_suit_credit,
     known_stock_assembly_detail,
     known_stock_remaining,
     remainder_is_complete,
@@ -95,7 +96,9 @@ def test_full_deal_opening_adds_the_known_stock_residue():
     assert detail["defined"] is True
     assert detail["join_actions"] == 96
     assert detail["dealt_stock_cards"] == 50
-    assert detail["extra_tableau"] == 46
+    assert detail["deal_suit_credit"] == 40
+    assert detail["raw_extra_tableau"] == 46
+    assert detail["extra_tableau"] == 56
     for suit in "shdc":
         assert detail["by_suit"][suit] == {
             "m": 2,
@@ -103,13 +106,16 @@ def test_full_deal_opening_adds_the_known_stock_residue():
             "suit_lb": 24,
             "feasible": True,
         }
-    assert known_stock_remaining(opening) == 51
-    assert admissible_remaining(opening) == 51
+    assert known_stock_remaining(opening) == 61
+    assert admissible_remaining(opening) == 61
     assert "stock_rows(state) == 0" in inspect.getsource(admissible_remaining)
-    # An opening-like residue of 51 cannot beat a verified 172 once g reaches 121.
-    # The old deal-and-reveal figure of 5 still can.
+    # Crediting all 50 dealt cards leaves h=51, which first loses to a
+    # verified 172 at g=121. Available targets cut that credit to 40, so
+    # the same opening residue loses at g=111. Reveal-only h=5 still cannot.
     assert proof_prune(120, 51, 172) is False
     assert proof_prune(121, 51, 172) is True
+    assert proof_prune(110, 61, 172) is False
+    assert proof_prune(111, 61, 172) is True
     assert proof_prune(121, 5, 172) is False
 
 
@@ -154,3 +160,86 @@ def test_verified_route_stays_admissible(label, path, total, empty_index, empty_
     assert tighter_while_stocked is True
     assert g == total
     assert state.is_solved()
+
+
+def _ten(tokens: list[str | None]) -> list[Column]:
+    columns = []
+    for token in tokens:
+        if token is None:
+            columns.append(Column([], []))
+        else:
+            columns.append(Column([], [Card.parse(token)]))
+    return columns
+
+
+def _kings(count: int) -> list[str]:
+    suits = ("s", "h", "d", "c")
+    return [f"k{suits[index % 4]}" for index in range(count)]
+
+
+def test_deal_credit_counts_only_available_targets():
+    # One 8h is on the tableau. A 7h can land on it. A king cannot.
+    # An 8h dealt in the same row is not a pad for that 7h.
+    same_row = SpiderState(
+        _ten(["8h", *([None] * 9)]),
+        [Card.parse(token) for token in ("7h", "8h", *_kings(8))],
+        [],
+    )
+    assert deal_suit_credit(same_row) == 1
+
+    shared = SpiderState(
+        _ten(["8h", *([None] * 9)]),
+        [Card.parse(token) for token in ("7h", "7h", *_kings(8))],
+        [],
+    )
+    assert deal_suit_credit(shared) == 1
+
+    both = SpiderState(
+        _ten(["8h", "8h", *([None] * 8)]),
+        [Card.parse(token) for token in ("7h", "7h", *_kings(8))],
+        [],
+    )
+    assert deal_suit_credit(both) == 2
+
+
+def test_a_later_deal_may_use_a_card_the_next_deal_places():
+    later = ["7h", *_kings(9)]
+    nxt = ["8h", *_kings(9)]
+    stock = [Card.parse(token) for token in later + nxt]
+    ready = SpiderState(_ten([None] * 10), stock, [])
+    assert deal_suit_credit(ready) == 1
+    swapped = SpiderState(
+        _ten([None] * 10),
+        [Card.parse(token) for token in nxt + later],
+        [],
+    )
+    assert deal_suit_credit(swapped) == 0
+
+
+def test_replayed_deal_landings_stay_inside_the_next_row_credit():
+    opening = _opening()
+    paths = (
+        ROOT / "solutions" / "4925153_assisted_135.moves",
+        ROOT / "solutions" / "4925153_canonical.moves",
+        ROOT / "solutions" / "4925153_autonomous_185.moves",
+    )
+    deals = 0
+    for path in paths:
+        state = opening.clone()
+        for action in parse_moves_file(path):
+            if action != ("deal",):
+                src, dst, count = action
+                state.move(src, dst, count)
+                continue
+            nxt = state.clone()
+            nxt.stock = list(state.stock[-10:])
+            hits = 0
+            for index, card in enumerate(state.stock[-10:]):
+                top = state.columns[index].top()
+                if top is not None and top.suit == card.suit and top.rank == card.rank + 1:
+                    hits += 1
+            assert hits <= deal_suit_credit(nxt)
+            deals += 1
+            state.deal()
+        assert state.is_solved()
+    assert deals == 15

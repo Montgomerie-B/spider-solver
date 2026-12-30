@@ -25,9 +25,10 @@ def admissible_remaining(state: SpiderState) -> int:
     """Safe lower bound on remaining corrected MW. Not a debt score.
 
     Raw stock-empty assembly stays off while a deal remains. A full deal
-    may add the known-stock join residue, which already credits every
-    future deal card and never exceeds the stock-empty figure once the
-    stock is gone.
+    may add the known-stock join residue. That residue credits a future
+    deal card only when the card can land on an available same-suit
+    target, and it never exceeds the stock-empty figure once the stock
+    is gone.
     """
 
     bound = int(compute_solution_lower_bound(state).h_admissible)
