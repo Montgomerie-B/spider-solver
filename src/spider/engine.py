@@ -177,7 +177,7 @@ class SpiderState:
             for k in range(1, len(up) + 1):
                 run = up[-k:]
                 if not self.is_movable_run(run):
-                    continue
+                    break
                 for dst in range(10):
                     if src == dst:
                         continue

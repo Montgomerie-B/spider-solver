@@ -156,6 +156,7 @@ class GlobalSearchResult:
     prefix_len: int = 0
     search_kind_label: str = ""
     suffix_stats: dict = field(default_factory=dict)
+    max_g: Optional[int] = None
 
     def to_dict(self) -> dict:
         partial = None if self.best_partial is None else dict(self.best_partial)
@@ -369,8 +370,6 @@ def search_strategy_guided(
     def order(state: SpiderState, actions: List[Action]) -> List[Action]:
         return strategic_action_order(state, actions, seed=seed)
 
-    ceiling = None if incumbent_cost is None else int(incumbent_cost) - 1
-
     def lower_bound(state: SpiderState, g: int) -> int:
         return admissible_remaining(state)
 
@@ -415,6 +414,7 @@ def search_strategy_guided(
     out.cpu_s = time.process_time() - cpu_started
     out.peak_rss_mb = kr.peak_rss_mb
     out.stop_reason = kr.stop_reason
+    out.max_g = kr.max_g
     out.lane_pops = dict(kr.lane_pops)
     path: List[Action] = []
     if kr.terminals:

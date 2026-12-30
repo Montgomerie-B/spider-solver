@@ -44,6 +44,13 @@ def test_pack_matches_tuple_order_inside_each_lane():
             assert unpack_lane_key(lane, packed) == (tuple(key), 7)
 
 
+def test_whole_game_foundation_key_keeps_four_tuple_order():
+    earlier = (0, 4, 1, 3)
+    later = (0, 5, 1, 3)
+    assert pack_lane_key("foundation", earlier, 1) < pack_lane_key("foundation", later, 1)
+    assert pack_lane_key("foundation", (-1, 9, 2, 4), 2) < pack_lane_key("foundation", earlier, 2)
+
+
 def test_equal_keys_keep_the_earlier_tie_sequence_first():
     earlier = pack_lane_key("cost", (4,), 10)
     later = pack_lane_key("cost", (4,), 11)

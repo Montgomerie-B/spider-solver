@@ -264,6 +264,7 @@ def search_whole_game(
         is_terminal=lambda st: st.is_solved(),
         actions_fn=all_legal_actions,
         on_progress=on_progress,
+        representation="compact",
     )
     out.unique = kr.unique
     out.expanded = kr.expanded

@@ -11,6 +11,7 @@ from pathlib import Path
 from spider.app_paths import repo_root
 from spider.autonomous_solve_campaign import atomic_write_json
 from spider.packaged_runtime import ABSOLUTE_IDENTITY_CAP, load_manifest, resource_report
+from spider.opening_search import has_verified_incumbent
 from spider.unattended_optimiser import (
     best_moves_path,
     coerce_run_start,
@@ -241,7 +242,13 @@ class OptimisePanel:
         except (TypeError, ValueError):
             return 0
 
-    def _write_control(self, command: str, *, started: float | None = None) -> None:
+    def _write_control(
+        self,
+        command: str,
+        *,
+        started: float | None = None,
+        opening_search: dict | None = None,
+    ) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         current = read_json(self._control_path())
         if started is None:
@@ -251,6 +258,8 @@ class OptimisePanel:
             "run_started_at": started,
             "settings": self._settings(),
         }
+        if opening_search is not None:
+            payload["opening_search"] = opening_search
         atomic_write_json(self._control_path(), payload)
 
     def _spawn(self) -> None:
@@ -274,11 +283,39 @@ class OptimisePanel:
             self.status.set("Worker already running.")
             self._schedule()
             return
+        session = getattr(self.app, "session", None)
+        deal_id = None if session is None else str(session.deal_id)
+        opening = bool(deal_id) and not has_verified_incumbent(deal_id)
+        if opening:
+            self.directory = _campaign_directory(None).parent / str(deal_id)
+            self.directory.mkdir(parents=True, exist_ok=True)
         if (self.directory / "campaign.json").is_file():
             recover_campaign(self.directory, requested_stop=False)
-        self._write_control("run", started=time.time())
+        if opening:
+            deal_path = self.directory / "opening_deal.txt"
+            deal_path.write_text(
+                " ".join(str(card) for card in session.cards),
+                encoding="utf-8",
+            )
+            self._write_control(
+                "run",
+                started=time.time(),
+                opening_search={
+                    "deal_id": deal_id,
+                    "deal_path": str(deal_path),
+                    "cost_ceiling": 300,
+                },
+            )
+        else:
+            self._write_control("run", started=time.time())
         self._spawn()
-        self.status.set("Worker started. Replay and window controls stay available.")
+        if opening:
+            self.status.set(
+                f"Opening search for {deal_id}. "
+                "A time, unique, or memory stop is not a proof."
+            )
+        else:
+            self.status.set("Worker started. Replay and window controls stay available.")
         self._schedule()
 
     def pause(self) -> None:

@@ -51,8 +51,8 @@ CAP_STOPS = frozenset({
 # Identities the disk frontier may retain. The RSS cap still bounds RAM.
 DISK_IDENTITY_CAP = 2_000_000_000
 EXHAUSTED_ROUTE_TEXT = (
-    "The best route is exhausted under the current ceiling. "
-    "No cheaper game remains inside that boundary."
+    "The widened prefixes of the best route are exhausted under the current ceiling. "
+    "Move 1 was not a search root, so this does not show that no cheaper game remains."
 )
 HELD_ROUTE_TEXT = (
     "The best route is not optimised. Unfinished prefixes remain inside the ceiling. "
@@ -783,6 +783,7 @@ class OptimiserCampaign:
 
     def recover_running(self, *, requested_stop: bool) -> int:
         changed = 0
+        retained_any = False
         for job in self.campaign.get("jobs") or []:
             if job.get("state") != "running":
                 continue
@@ -796,17 +797,34 @@ class OptimiserCampaign:
             from spider.search_spill import FrontierSpill
 
             stored = FrontierSpill.peek(spill)
+            if not (stored and stored.get("resumable")):
+                cfg = (job.get("identity") or {}).get("configuration") or {}
+                resume = cfg.get("resume_frontier")
+                if resume:
+                    stored = FrontierSpill.peek(resume)
+                    spill = Path(resume)
             if stored and stored.get("resumable"):
                 job["frontier_retained"] = True
                 job["frontier_stuck"] = False
                 job["frontier_path"] = str(spill)
                 job["recovery"] = RETAINED_FRONTIER_TEXT
+                retained_any = True
+            else:
+                job["frontier_retained"] = False
+                job["frontier_path"] = None
+                identity = job.get("identity")
+                cfg = dict((identity or {}).get("configuration") or {})
+                if int(cfg.get("frontier_generation") or 0) > 0 and isinstance(identity, dict):
+                    cfg["frontier_generation"] = 0
+                    cfg.pop("resume_frontier", None)
+                    identity["configuration"] = cfg
             changed += 1
         if changed:
             self.campaign["phase"] = "stopped" if requested_stop else "interrupted"
+            recovery = RETAINED_FRONTIER_TEXT if retained_any else RECOVERY_TEXT
             self.log(
                 f"Recorded {changed} unfinished job(s) as "
-                f"{'stopped' if requested_stop else 'interrupted'}. {RECOVERY_TEXT}"
+                f"{'stopped' if requested_stop else 'interrupted'}. {recovery}"
             )
         return changed
 
@@ -1072,8 +1090,8 @@ class OptimiserCampaign:
             self.log(
                 "No time limit. This prefix stays inside the best-route ceiling "
                 "until its frontier finishes. If memory fills, the frontier is stored "
-                "on disk and the same prefix continues. The deal is optimised only when "
-                "every prefix inside the ceiling has a finished frontier."
+                "on disk and the same prefix continues. A finished prefix is not a proof "
+                "that move 1 has been searched."
             )
         elif float(budget["applied_time_limit_s"]) <= 0:
             self.log("Campaign allowance is exhausted. This attempt was not started.")
@@ -1213,6 +1231,20 @@ def recover_campaign(directory: Path, *, requested_stop: bool) -> dict:
 def supervise(directory: Path) -> int:
     campaign = OptimiserCampaign(directory)
     campaign.load()
+    control = read_control(campaign.directory)
+    opening = control.get("opening_search")
+    if isinstance(opening, dict) and opening.get("deal_path"):
+        from spider.opening_search import run_opening_campaign
+
+        try:
+            return run_opening_campaign(campaign, opening, control.get("settings") or {})
+        except Exception:
+            campaign.campaign["phase"] = "failed"
+            try:
+                campaign.log("Opening search failed.\n" + traceback.format_exc())
+            except OSError:
+                return 1
+            return 1
     try:
         campaign.recover_running(requested_stop=False)
         campaign.campaign["phase"] = "planning"

@@ -11,6 +11,7 @@ from __future__ import annotations
 import array
 import json
 import sqlite3
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +30,30 @@ def _decode_action(raw: Optional[str]):
     if raw is None:
         return None
     return tuple(json.loads(raw))
+
+
+def _dump_solution(result) -> bytes:
+    payload = {
+        "incumbent_g": result.incumbent_g,
+        "terminals": [
+            {
+                "node": int(item["node"]),
+                "g": int(item["g"]),
+                "origin": int(item["origin"]),
+                "ident": item["ident"],
+                "store": item["store"],
+                "action": None if item.get("action") is None else list(item["action"]),
+            }
+            for item in result.terminals
+        ],
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def _keep_hot(hot: OrderedDict, limit: int) -> None:
+    extra = len(hot) - int(limit)
+    for _ in range(max(0, extra)):
+        hot.popitem(last=False)
 
 
 def _dump_heap(items: list) -> bytes:
@@ -52,7 +77,11 @@ def _load_heap(blob: bytes) -> list:
     body = blob[1:]
     if kind == b"I":
         return [int.from_bytes(body[i:i + 16], "little", signed=False) for i in range(0, len(body), 16)]
-    return list(json.loads(body.decode("utf-8")))
+    loaded = json.loads(body.decode("utf-8"))
+    restored = []
+    for item in loaded:
+        restored.append(tuple(item) if isinstance(item, list) else item)
+    return restored
 
 
 class FrontierSpill:
@@ -64,9 +93,9 @@ class FrontierSpill:
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=NORMAL")
         self._schema()
-        self.hot_nodes: dict = {}
-        self.hot_best: dict = {}
-        self.hot_expand: dict = {}
+        self.hot_nodes: OrderedDict = OrderedDict()
+        self.hot_best: OrderedDict = OrderedDict()
+        self.hot_expand: OrderedDict = OrderedDict()
         self.hot_pruned: set = set()
         self.hot_limit = _HOT_LIMIT
         self.checkpoint_expanded = -50_000
@@ -250,6 +279,10 @@ class FrontierSpill:
         self._set_meta("proof_prune_identities", int(result.proof_prune_identities))
         self._set_meta("node_count", int(self.node_count))
         self._set_meta("resumable", "1")
+        self.con.execute(
+            "INSERT OR REPLACE INTO blobs(k, v) VALUES (?, ?)",
+            ("solution", _dump_solution(result)),
+        )
         self.con.commit()
         self.resumable = True
         self.checkpoint_expanded = int(result.expanded)
@@ -280,6 +313,30 @@ class FrontierSpill:
         )
         return {key: int(self._meta(key) or 0) for key in keys}
 
+    def load_solution(self) -> dict:
+        row = self.con.execute("SELECT v FROM blobs WHERE k='solution'").fetchone()
+        if not row or not row[0]:
+            return {"incumbent_g": None, "terminals": []}
+        payload = json.loads(bytes(row[0]).decode("utf-8"))
+        terminals = []
+        for item in payload.get("terminals") or []:
+            action = item.get("action")
+            terminals.append(
+                {
+                    "node": int(item["node"]),
+                    "g": int(item["g"]),
+                    "origin": int(item["origin"]),
+                    "ident": str(item["ident"]),
+                    "store": str(item["store"]),
+                    "action": None if action is None else tuple(action),
+                }
+            )
+        incumbent = payload.get("incumbent_g")
+        return {
+            "incumbent_g": None if incumbent is None else int(incumbent),
+            "terminals": terminals,
+        }
+
 
 class _DiskMap:
     def __init__(self, spill: FrontierSpill, table: str, hot: dict):
@@ -289,6 +346,7 @@ class _DiskMap:
 
     def get(self, key, default=None):
         if key in self.hot:
+            self.hot.move_to_end(key)
             return self.hot[key]
         row = self.spill.con.execute(
             f"SELECT g FROM {self.table} WHERE ident=?",
@@ -298,6 +356,7 @@ class _DiskMap:
             return default
         value = int(row[0])
         self.hot[key] = value
+        self.hot.move_to_end(key)
         self._trim()
         return value
 
@@ -313,6 +372,7 @@ class _DiskMap:
     def __setitem__(self, key, value) -> None:
         new = key not in self
         self.hot[key] = int(value)
+        self.hot.move_to_end(key)
         self.spill.con.execute(
             f"INSERT OR REPLACE INTO {self.table}(ident, g) VALUES (?, ?)",
             (key, int(value)),
@@ -328,8 +388,7 @@ class _DiskMap:
         return int(row[0])
 
     def _trim(self) -> None:
-        if len(self.hot) > self.spill.hot_limit:
-            self.hot.clear()
+        _keep_hot(self.hot, self.spill.hot_limit)
 
 
 class _DiskNodes:
@@ -339,24 +398,26 @@ class _DiskNodes:
     def __len__(self) -> int:
         return int(self.spill.node_count)
 
+    def _remember(self, index: int, node) -> None:
+        hot = self.spill.hot_nodes
+        hot[index] = node
+        hot.move_to_end(index)
+        _keep_hot(hot, self.spill.hot_limit)
+
     def append(self, node) -> None:
         index = int(self.spill.node_count)
         self.spill.insert_node(index, node)
-        self.spill.hot_nodes[index] = node
         self.spill.node_count += 1
-        if len(self.spill.hot_nodes) > self.spill.hot_limit:
-            self.spill.hot_nodes.clear()
+        self._remember(index, node)
 
     def __getitem__(self, index: int):
         index = int(index)
         held = self.spill.hot_nodes.get(index)
         if held is not None:
+            self.spill.hot_nodes.move_to_end(index)
             return held
         node = self.spill.fetch_node(index)
-        self.spill.hot_nodes[index] = node
-        if len(self.spill.hot_nodes) > self.spill.hot_limit:
-            self.spill.hot_nodes.clear()
-            self.spill.hot_nodes[index] = node
+        self._remember(index, node)
         return node
 
     def __iter__(self):

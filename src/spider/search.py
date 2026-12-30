@@ -153,19 +153,15 @@ def order_moves(
                 pass
         score -= enable_bonus
 
-        # Direct space-work reduction bonus: reward moves (especially parks from fd-bearing columns)
-        # that lower the total visible face-up on columns that still have face-down. This is the
-        # "clear the visible to create the gold spaces" signal the human uses; now reinforced in
-        # move ordering (on top of the -4*sw in deal_aware heap priority and the sw term in best_deal_key).
         try:
-            if src_col.face_down:  # moving a run off a column that can still yield a new space
+            if src_col.face_down:
                 sw_before = sum(len(c.face_up) for c in state.columns if c.face_down)
                 st = state.clone()
                 st.move(src, dst, k)
                 sw_after = sum(len(c.face_up) for c in st.columns if c.face_down)
                 if sw_after < sw_before:
                     reduction = sw_before - sw_after
-                    score -= min(reduction, 20) * 2.5  # v35: much stronger sw-reduction ordering (min 20 * 2.5) to more aggressively promote moves (incl catalytic parks) that net reduce visible work on fd columns. Complements the early budget boost and -30*sw heap for canon r0/r1 pre paths.
+                    score -= min(reduction, 20) * 2.5
         except Exception:
             pass
 
@@ -194,6 +190,7 @@ class SearchResult:
     mw_cost: int
     nodes: int
     seconds: float
+    stop_reason: str = ""
 
 
 def apply_move_on_clone(state: SpiderState, move: Move) -> Tuple[SpiderState, int]:
@@ -282,11 +279,12 @@ def bounded_finisher(
     jitter: float = 0.0,
     progress: bool = False,
 ) -> SearchResult:
-    """Best-first search on MW cost (no deals) for endgame."""
+    """Endgame search on MW cost. A beam result is not a minimum-cost proof."""
     start = time.time()
     tt = TranspositionTable()
     frontier: List[Tuple[Tuple, int, int, int, SpiderState, List[Move]]] = []
     uid = 0
+    discarded = False
     heapq.heappush(
         frontier,
         ((0, finisher_heuristic(root)), 0, uid, 0, root.clone(), []),
@@ -304,7 +302,8 @@ def bounded_finisher(
                 print(f"[finisher] foundations={best_foundations} g={g} nodes={nodes}")
         if state.is_solved():
             actions: List[Action] = list(path)
-            return SearchResult(True, actions, g, nodes, time.time() - start)
+            reason = "beam discarded" if discarded else "solved"
+            return SearchResult(True, actions, g, nodes, time.time() - start, reason)
         if g >= upper_bound:
             continue
         if tt.seen_worse_or_equal(state, g):
@@ -330,13 +329,17 @@ def bounded_finisher(
             )
 
         if len(frontier) > beam_width:
-            frontier = frontier[:beam_width]
+            frontier = heapq.nsmallest(beam_width, frontier)
+            heapq.heapify(frontier)
+            discarded = True
 
     if frontier:
         _, g, _, _, st, path = frontier[0]
         if st.is_solved():
-            return SearchResult(True, list(path), g, nodes, time.time() - start)
-    return SearchResult(False, [], 9999, nodes, time.time() - start)
+            reason = "beam discarded" if discarded else "solved"
+            return SearchResult(True, list(path), g, nodes, time.time() - start, reason)
+    reason = "beam discarded" if discarded else "incomplete"
+    return SearchResult(False, [], 9999, nodes, time.time() - start, reason)
 
 
 def ida_star(

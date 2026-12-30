@@ -15,7 +15,12 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from spider.engine import SpiderState
 from spider.metrics import Action
 from spider.packed_heap import SEQ_MASK, pack_lane_key
-from spider.packed_state import pack_post_stock_symmetry_state, pack_state, unpack_state
+from spider.packed_state import (
+    pack_post_stock_symmetry_state,
+    pack_state,
+    pack_whole_game_identity,
+    unpack_state,
+)
 from spider.research_actions import (
     apply_action,
     capture_state,
@@ -135,6 +140,18 @@ class KernelResult:
             cur = rec.parent
         path.reverse()
         return path
+
+
+def _store_and_identity(state: SpiderState, store_fn, identity_fn, compact: bool):
+    """Pack the ordered store once when the whole-game key is that store."""
+
+    store = store_fn(state)
+    if state.stock and store_fn is pack_state and identity_fn is pack_whole_game_identity:
+        return store, store
+    ident = identity_fn(state)
+    if compact and ident == store:
+        ident = store
+    return store, ident
 
 
 def reconstruct_path(nodes: Sequence[SearchNode], node: int) -> List[Action]:
@@ -270,6 +287,15 @@ def run_search(
             result.stale_skips = int(counters["stale_skips"])
             result.lower_bound_prunes = int(counters["lower_bound_prunes"])
             result.proof_prune_identities = int(counters["proof_prune_identities"])
+            saved = spill.load_solution()
+            result.terminals = list(saved["terminals"])
+            if saved["incumbent_g"] is not None:
+                incumbent = int(saved["incumbent_g"])
+                result.incumbent_g = incumbent
+                if slack is not None and paid_box[0] is not None:
+                    paid_box[0] = min(int(paid_box[0]), incumbent + int(slack))
+                    if limits.proof_ceiling is None:
+                        proof_box[0] = paid_box[0]
             resumed = True
 
     def note_rss() -> bool:
@@ -294,7 +320,6 @@ def run_search(
             elif crossed and spill.active:
                 if spill.due(result.expanded):
                     spill.checkpoint(heaps, entry_nodes, result)
-                spill.shrink()
                 import gc
                 gc.collect()
                 rss = rss_mb()
@@ -372,9 +397,7 @@ def run_search(
         rec = roots[origin]
         store = bytes.fromhex(rec["ordered_digest"])
         st0 = unpack_fn(store)
-        ident = identity_fn(st0)
-        if compact and ident == store:
-            ident = store
+        _packed, ident = _store_and_identity(st0, store_fn, identity_fn, compact)
         g0 = int(rec["g"])
         if ident in best_g:
             if g0 < best_g[ident]:
@@ -430,14 +453,15 @@ def run_search(
             empty_streak = 0
             continue
         empty_streak = 0
-        seen_expand[node.ident] = g
         if limits.max_depth is not None and node.depth >= int(limits.max_depth):
+            seen_expand[node.ident] = g
             result.depth_skips += 1
             result.hit_depth_limit = True
             empty_streak = 0
             continue
         state = unpack_fn(node.store)
         if is_terminal(state):
+            seen_expand[node.ident] = g
             continue
         actions = (actions_fn or tableau_actions)(state)
         if action_order is not None:
@@ -460,10 +484,9 @@ def run_search(
                 apply_action(state, action)
                 result.generated += 1
                 result.generated_by_g[child_g] = result.generated_by_g.get(child_g, 0) + 1
-                child_store = store_fn(state)
-                child_ident = identity_fn(state)
-                if compact and child_ident == child_store:
-                    child_ident = child_store
+                child_store, child_ident = _store_and_identity(
+                    state, store_fn, identity_fn, compact
+                )
                 prev = best_g.get(child_ident)
                 if prev is not None and child_g >= prev:
                     result.duplicate_skips += 1
@@ -477,9 +500,8 @@ def run_search(
                         pruned_identities.add(child_ident)
                         result.proof_prune_identities += 1
                     continue
-                # max_unique is the number of distinct identities admitted.
-                # The identity that fills the cap is stored and terminal-checked.
-                # The previous code counted that child and dropped it first.
+                # max_unique counts distinct identities. The child that fills
+                # the cap is stored. Later actions of this parent stay pending.
                 new_identity = prev is None
                 if new_identity and result.unique >= limits.max_unique:
                     result.stop_reason = "unique limit"
@@ -541,6 +563,10 @@ def run_search(
                     break
             finally:
                 restore_state(state, cap)
+        if result.stop_reason == "unique limit":
+            push(node_i, state, g)
+        else:
+            seen_expand[node.ident] = g
         if result.stop_reason in ("unique limit", "time limit", "rss abort", "abort", "solved", "frontier key limit"):
             break
         if incumbent is not None and slack is not None:

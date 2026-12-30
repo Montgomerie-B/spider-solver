@@ -13,7 +13,6 @@ from __future__ import annotations
 from typing import Sequence, Tuple
 
 # 4,294,967,296 pushes. The 100k opening used about 710,000.
-# A spilled frontier keeps this tie sequence past the old 26-bit wall.
 SEQ_BITS = 32
 SEQ_MASK = (1 << SEQ_BITS) - 1
 
@@ -48,17 +47,26 @@ _SPECS = {name: _widths(limits) for name, limits in _LANE_LIMITS.items()}
 
 
 def pack_lane_key(lane: str, key: Sequence[int], seq: int) -> int:
-    """Pack one lane key and its tie sequence. Smaller tuples stay smaller."""
+    """Pack one lane key and its tie sequence. Smaller tuples stay smaller.
 
+    The suit foundation key has five components. The whole-game foundation
+    key has four. A constant proximity slot keeps that four-tuple order.
+    """
+
+    values = tuple(int(part) for part in key)
+    if lane == "foundation" and len(values) == 4:
+        values = (values[0], 0, values[1], values[2], values[3])
+    else:
+        values = key
     spec = _SPECS.get(lane)
     if spec is None:
         raise PackedKeyOverflow(f"lane {lane!r} has no packed layout")
-    if len(key) != len(spec):
+    if len(values) != len(spec):
         raise PackedKeyOverflow(f"lane {lane!r} expected {len(spec)} components, got {len(key)}")
     if seq < 0 or seq > SEQ_MASK:
         raise PackedKeyOverflow(f"tie sequence {seq} is outside 0..{SEQ_MASK}")
     packed = 0
-    for value, (low, width) in zip(key, spec):
+    for value, (low, width) in zip(values, spec):
         shifted = int(value) - low
         if shifted < 0 or shifted >= (1 << width):
             raise PackedKeyOverflow(f"lane {lane!r} component {int(value)} is outside the packed range")

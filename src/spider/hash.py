@@ -7,6 +7,7 @@ from typing import Dict, Optional, Tuple
 
 from .cards import card_id
 from .engine import SpiderState
+from .packed_state import pack_state
 
 # Fixed seed for reproducible hashes across runs.
 random.seed(1337)
@@ -29,21 +30,25 @@ def zobrist(state: SpiderState) -> int:
 
 
 class TranspositionTable:
-    """Best g-cost seen per position (MW moves spent to reach state)."""
+    """Best g-cost seen per packed position.
+
+    ``zobrist`` ignores order and cancels a repeated card id. This table
+    keys on ``pack_state`` so those states stay distinct.
+    """
 
     def __init__(self) -> None:
-        self._best: Dict[int, int] = {}
+        self._best: Dict[bytes, int] = {}
 
     def clear(self) -> None:
         self._best.clear()
 
     def seen_worse_or_equal(self, state: SpiderState, g: int) -> bool:
-        key = zobrist(state)
+        key = pack_state(state)
         prev = self._best.get(key)
         return prev is not None and prev <= g
 
     def store(self, state: SpiderState, g: int) -> None:
-        key = zobrist(state)
+        key = pack_state(state)
         prev = self._best.get(key)
         if prev is None or g < prev:
             self._best[key] = g
