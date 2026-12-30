@@ -1,7 +1,8 @@
 """Cost-ordered search from the opening of one deal.
 
-The 4925153 widener is a different entry. This search does not read a
-published route. A time, unique, or memory stop is not a proof.
+The 4925153 widener is a different entry. This search does not play a
+published route. A replayed cost, when the file is on disk, is only a
+ceiling. A time, unique, or memory stop is not a proof.
 """
 
 from __future__ import annotations
@@ -18,10 +19,33 @@ from spider.search_kernel import SearchLimits, reconstruct_path, run_search
 
 VERIFIED_INCUMBENT_DEAL = "4925153"
 OPENING_CEILING = 300
+# Replay-checked complete game in this checkout. Ceiling for a proof search
+# is this cost minus one. The Play Lab button still uses the route widener.
+REPLAYED_INCUMBENT_FILES = {
+    "4925153": ("solutions/4925153_assisted_135.moves", 135),
+}
 
 
 def has_verified_incumbent(deal_id: str) -> bool:
     return str(deal_id) == VERIFIED_INCUMBENT_DEAL
+
+
+def replayed_incumbent_cost(deal_id: str) -> int | None:
+    """Cost of the replay-checked game for an opening proof search.
+
+    ``has_verified_incumbent`` still means the Play Lab button widens a
+    route. This cost is separate: it only lowers the proof ceiling.
+    A missing file leaves the ceiling at the caller's hard cap.
+    """
+
+    item = REPLAYED_INCUMBENT_FILES.get(str(deal_id))
+    if item is None:
+        return None
+    relative, cost = item
+    path = Path(__file__).resolve().parents[2] / relative
+    if not path.is_file():
+        return None
+    return int(cost)
 
 
 def search_from_opening(
@@ -134,6 +158,13 @@ def run_opening_campaign(campaign, opening: dict, settings: dict) -> int:
         f"Opening search from move 1 for deal {deal_id}. "
         "The packaged 140 seed is not used."
     )
+    incumbent = replayed_incumbent_cost(deal_id)
+    if incumbent is not None:
+        campaign.log(
+            f"Replayed incumbent {incumbent} sets the proof ceiling to {incumbent - 1}. "
+            "A finished search with no win would prove that no cheaper game exists. "
+            "A time, unique, or memory stop does not."
+        )
     chosen = campaign.campaign["settings"]
     resources = campaign.campaign["resources"]
     spill = campaign.directory / "opening" / "frontier.sqlite"
@@ -144,6 +175,7 @@ def run_opening_campaign(campaign, opening: dict, settings: dict) -> int:
             max_unique=int(chosen["max_unique"]),
             rss_abort_mb=float(resources["effective_rss_mb"]),
             cost_ceiling=int(opening.get("cost_ceiling") or OPENING_CEILING),
+            incumbent_cost=incumbent,
             spill_dir=str(spill),
         )
     except Exception as exc:

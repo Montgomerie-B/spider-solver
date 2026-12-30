@@ -17,6 +17,7 @@ Play Lab's "Load canonical solution or partial route" dialog opens this folder. 
 | `4925153_assisted_156.moves` | Pre-120 assisted 156 |
 | `4925153_assisted_151.moves` through `4925153_assisted_140.moves` | Pre-120 assisted 151–140 |
 | `4925153_assisted_139.moves` | Play Lab optimiser 139, hash `9f954355f8040751` |
+| `4925153_assisted_135.moves` | Play Lab optimiser 135, path hash `40c834b405e86c2f` |
 
 ## Deal 4925153
 
