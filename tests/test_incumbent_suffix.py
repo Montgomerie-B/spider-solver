@@ -104,8 +104,8 @@ def test_own_routes_share_the_130_prefix_and_authenticated_bounds(corpus):
     at_142 = bound_at(opening, route["actions"], 142)
     at_143 = bound_at(opening, route["actions"], 143)
     assert opening_bound["g"] == 0
-    assert opening_bound["h"] == 5
-    assert opening_bound["f"] == 5
+    assert opening_bound["h"] == 51
+    assert opening_bound["f"] == 51
     assert stock_empty["stock_cards"] == 0
     assert stock_empty["g"] == 58
     assert stock_empty["h"] == 59

@@ -1,7 +1,9 @@
 """Admissible stock-empty assembly cost-to-go.
 
 Current-state facts only. No route history, no canonical, no suit
-preference. Active only when the stock is empty.
+preference. ``assembly_lb`` is active only when the stock is empty.
+``known_stock_remaining`` may also run while cards remain to be dealt,
+and only when the tableau, stock, and foundations are one full deal.
 
 Physical remaining suit material is represented as disjoint rank
 intervals (visible same-suit descending components, including
@@ -262,6 +264,121 @@ def stock_empty_assembly_h(state: SpiderState, g: int = 0) -> int:
     if stock_rows(state) != 0:
         return 0
     return assembly_lb(state)
+
+
+def remainder_is_complete(state: SpiderState) -> bool:
+    """True when tableau, stock, and foundations are one full two-deck deal.
+
+    A partial fixture does not have a suit multicover, so the known-stock
+    term stays off it.
+    """
+
+    found = Counter(foundation_suits(state))
+    counts: Counter = Counter()
+    for column in state.columns:
+        for card in list(column.face_down) + list(column.face_up):
+            counts[(card.suit, int(card.rank))] += 1
+    for card in state.stock:
+        counts[(card.suit, int(card.rank))] += 1
+    expected = 0
+    for suit in SUITS:
+        need = max(0, 2 - int(found.get(suit) or 0))
+        expected += need * 13
+        for rank in RANKS:
+            if counts[(suit, rank)] != need:
+                return False
+    return sum(counts.values()) == expected
+
+
+def units_with_known_stock(state: SpiderState, suit: str) -> List[Interval]:
+    """Tableau intervals plus each still-to-be-dealt stock card as a singleton."""
+
+    units = physical_units(state, suit)
+    deals = stock_rows(state)
+    # The next deal is the end of the pile. Only complete rows can be dealt.
+    coming = list(state.stock[-10 * deals :]) if deals else []
+    for card in coming:
+        if card.suit == suit:
+            units.append((int(card.rank), int(card.rank)))
+    return units
+
+
+def known_stock_assembly_detail(state: SpiderState) -> dict:
+    """Join actions still required after crediting every future deal card.
+
+    A corrected-cost join lands on a card, so it is never a free
+    whole-column move. One tableau action creates at most one join and
+    at most one foundation, and the completing join may be that
+    foundation, so each suit still costs ``max(m, u - m)``. A deal can
+    do one such action per dealt card. Crediting every remaining stock
+    card is the kindest case. The extra is the paid tableau residue::
+
+        extra = max(0, sum(suit_lb) - dealt_stock_cards)
+
+    Incomplete material returns an inactive detail and must not prune.
+    """
+
+    remaining = copies_remaining(state)
+    deals = stock_rows(state)
+    dealt = 10 * deals
+    inactive = {
+        "active": False,
+        "defined": True,
+        "join_actions": 0,
+        "dealt_stock_cards": dealt,
+        "extra_tableau": 0,
+        "by_suit": {},
+        "copies_remaining": remaining,
+    }
+    if not remainder_is_complete(state):
+        return inactive
+    total = 0
+    defined = True
+    by_suit = {}
+    for suit in SUITS:
+        m = remaining[suit]
+        units = units_with_known_stock(state, suit) if m else []
+        if m <= 0:
+            by_suit[suit] = {"m": 0, "u": 0, "suit_lb": 0, "feasible": True}
+            continue
+        demand = [0] + [m] * 13
+        u = min_interval_multicover(units, demand)
+        lb, ok = suit_lower_bound(m, u)
+        if not ok:
+            defined = False
+        total += lb
+        by_suit[suit] = {"m": m, "u": u, "suit_lb": lb, "feasible": u is not None}
+    return {
+        "active": True,
+        "defined": defined,
+        "join_actions": int(total),
+        "dealt_stock_cards": dealt,
+        "extra_tableau": max(0, int(total) - dealt),
+        "by_suit": by_suit,
+        "copies_remaining": remaining,
+    }
+
+
+def known_stock_remaining(state: SpiderState) -> int:
+    """Admissible remaining cost, using known stock only on a full deal.
+
+    The same deal can also reveal cards, so the reveal residue and the
+    join residue share those deals. They are combined by max, then the
+    deals themselves are added. With an empty stock this is the existing
+    stock-empty assembly bound.
+    """
+
+    from spider.planner.lower_bounds import compute_solution_lower_bound
+
+    base = compute_solution_lower_bound(state)
+    deals = int(base.remaining_deals)
+    reveal_extra = max(0, int(base.h_admissible) - deals)
+    if stock_rows(state) == 0:
+        return deals + max(reveal_extra, assembly_lb(state))
+    detail = known_stock_assembly_detail(state)
+    if not detail["active"]:
+        return int(base.h_admissible)
+    return deals + max(reveal_extra, int(detail["extra_tableau"]))
 
 
 def completion_key(state: SpiderState, g: int, *, detail: Optional[dict] = None) -> Optional[tuple]:

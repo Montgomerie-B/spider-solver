@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from spider.assembly_lower_bound import stock_empty_assembly_h
+from spider.assembly_lower_bound import known_stock_remaining, stock_empty_assembly_h
 from spider.engine import SpiderState
 from spider.metrics import Action, format_action
 from spider.planner.lower_bounds import compute_solution_lower_bound
@@ -22,12 +22,19 @@ def stock_rows(state: SpiderState) -> int:
 
 
 def admissible_remaining(state: SpiderState) -> int:
-    """Safe lower bound on remaining corrected MW. Not a debt score."""
+    """Safe lower bound on remaining corrected MW. Not a debt score.
+
+    Raw stock-empty assembly stays off while a deal remains. A full deal
+    may add the known-stock join residue, which already credits every
+    future deal card and never exceeds the stock-empty figure once the
+    stock is gone.
+    """
 
     bound = int(compute_solution_lower_bound(state).h_admissible)
     if stock_rows(state) == 0:
         bound = max(bound, int(stock_empty_assembly_h(state, 0)))
-    return bound
+        return bound
+    return max(bound, int(known_stock_remaining(state)))
 
 
 def same_suit_bonds(state: SpiderState) -> int:
