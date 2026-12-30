@@ -20,6 +20,8 @@ SEQ_MASK = (1 << SEQ_BITS) - 1
 # foundation score reached -4854, bonds -55, corrected cost 141, foundations -4.
 _LANE_LIMITS = {
     "cost": ((0, 4095),),
+    # One proof lane: (g + h, h, g). Ordering only. The cost lane stays one component.
+    "proof": ((0, 8191), (0, 8191), (0, 8191)),
     "foundation": ((-15, 0), (-65535, 0), (0, 255), (0, 15), (0, 4095)),
     "reveal": ((0, 255), (-15, 0), (-15, 0), (0, 4095)),
     "workspace": ((-15, 0), (0, 255), (-255, 0), (0, 4095)),

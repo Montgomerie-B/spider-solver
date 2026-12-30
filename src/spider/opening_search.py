@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from spider.checked_options import order_by_checked_options
 from spider.engine import SpiderState
-from spider.human_strategy.evaluation import admissible_remaining
+from spider.endgame_exact import endgame_is_small, proof_remaining, prove_small_endgame
 from spider.metrics import replay_actions
 from spider.packed_state import pack_state, pack_whole_game_identity, unpack_state
 from spider.research_actions import all_legal_actions
@@ -33,26 +34,34 @@ def search_from_opening(
     incumbent_cost: int | None = None,
     spill_dir: str | None = None,
 ) -> dict:
-    """Search from move 0 on one cost lane.
+    """Search from move 0 on one proof lane.
 
-    ``incumbent_cost`` selects an admissible ceiling of ``incumbent_cost - 1``.
-    Cold search passes the integer ceiling and no remainder. ``harvest_slack``
-    0 keeps a found win and rejects only strictly dearer arrivals.
+    The lane order is ``g + h``. The prune is ``g + h > ceiling``. ``h`` is
+    the admissible remainder, and a proved small ending may raise it.
+    ``incumbent_cost`` selects a ceiling of ``incumbent_cost - 1``.
+    ``harvest_slack`` 0 keeps a found win and rejects only strictly dearer
+    arrivals. Checked options reorder legal moves and do not remove any.
     """
 
     if incumbent_cost is None:
         ceiling = int(cost_ceiling)
-        bound = None
-        kind = "hard_path_cap"
+        kind = "admissible_cap"
     else:
         ceiling = int(incumbent_cost) - 1
         if cost_ceiling is not None:
             ceiling = min(ceiling, int(cost_ceiling))
-
-        def bound(state: SpiderState, g: int) -> int:
-            return admissible_remaining(state)
-
         kind = "admissible_incumbent"
+
+    if endgame_is_small(opening):
+        prove_small_endgame(opening)
+
+    def bound(state: SpiderState, g: int) -> int:
+        return proof_remaining(state)
+
+    def lane_keys(state: SpiderState, g: int) -> dict:
+        h = int(bound(state, g))
+        return {"proof": (int(g) + h, h, int(g))}
+
     store = pack_state(opening)
     kr = run_search(
         [{"g": 0, "ordered_digest": store.hex()}],
@@ -67,10 +76,11 @@ def search_from_opening(
         identity_fn=pack_whole_game_identity,
         store_fn=pack_state,
         unpack_fn=unpack_state,
-        lane_names=("cost",),
-        lane_keys_fn=lambda state, g: {"cost": (int(g),)},
+        lane_names=("proof",),
+        lane_keys_fn=lane_keys,
         is_terminal=lambda state: state.is_solved(),
         actions_fn=all_legal_actions,
+        action_order=order_by_checked_options,
         lower_bound_fn=bound,
         representation="compact",
     )
@@ -105,7 +115,8 @@ def search_from_opening(
         "cost_ceiling": ceiling,
         "ceiling_kind": kind,
         "proof": proof,
-        "lanes": ["cost"],
+        "lanes": ["proof"],
+        "lower_bound_prunes": kr.lower_bound_prunes,
     }
 
 
@@ -152,6 +163,7 @@ def run_opening_campaign(campaign, opening: dict, settings: dict) -> int:
         "ceiling_kind": result["ceiling_kind"],
         "proof": result["proof"],
         "action_count": len(result["solution_actions"]),
+        "lower_bound_prunes": result["lower_bound_prunes"],
     }
     if result["proof"] and result["solved"]:
         text = (

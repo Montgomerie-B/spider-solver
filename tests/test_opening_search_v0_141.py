@@ -264,7 +264,7 @@ def test_opening_search_solves_from_move_zero_without_the_planner():
         rss_abort_mb=1024,
         cost_ceiling=20,
     )
-    assert result["lanes"] == ["cost"]
+    assert result["lanes"] == ["proof"]
     assert result["solved"] is True
     assert result["replay_ok"] is True
     assert result["proof"] is True
