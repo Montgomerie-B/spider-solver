@@ -11,6 +11,7 @@ from typing import Optional
 from spider.assembly_lower_bound import known_stock_remaining, stock_empty_assembly_h
 from spider.engine import SpiderState
 from spider.paid_nonjoin import paid_nonjoin_bump
+from spider.tight_residual import tight_residual
 from spider.metrics import Action, format_action
 from spider.planner.lower_bounds import compute_solution_lower_bound
 from spider.planner.space_lifecycle import empty_count
@@ -31,12 +32,14 @@ def admissible_remaining(state: SpiderState) -> int:
     target, and it never exceeds the stock-empty figure once the stock
     is gone. Deal 4925153 adds two paid non-joins on its pure suit-join
     closure, and one on the positions reached by a single paid non-join.
+    A finite tight set of this deal adds two at its core and one on the
+    positions one slack unit further out.
     """
 
     bound = int(compute_solution_lower_bound(state).h_admissible)
     if stock_rows(state) == 0:
         bound = max(bound, int(stock_empty_assembly_h(state, 0)))
-        return bound + paid_nonjoin_bump(state)
+        return bound + paid_nonjoin_bump(state) + tight_residual(state)
     return max(bound, int(known_stock_remaining(state)))
 
 

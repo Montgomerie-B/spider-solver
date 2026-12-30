@@ -57,7 +57,7 @@ def test_proof_lane_orders_by_f_then_h_then_g():
 def test_opening_of_the_real_deal_stays_on_the_fast_bound():
     opening = SpiderState.from_cards(load_deal(ROOT / "deals" / "4925153.txt"))
     assert endgame_is_small(opening) is False
-    assert proof_remaining(opening) == admissible_remaining(opening) == 63
+    assert proof_remaining(opening) == admissible_remaining(opening) == 65
 
 
 def test_checked_options_keep_every_legal_move_and_prefer_the_join():

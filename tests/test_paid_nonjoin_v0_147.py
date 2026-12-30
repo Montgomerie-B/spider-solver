@@ -3,8 +3,9 @@
 Same-suit joins, deals, and free empty-column moves reach 4274 positions
 and none of them is solved. One paid non-join, then those same moves,
 reaches 234053 further positions and still no foundation. The charge is
-2 on the closure and 1 on that larger set. The opening remainder is 63.
-Prefix 57 of the replayed 135 is outside both sets and stays at 51.
+2 on the closure and 1 on that larger set. With the tight residual the
+opening remainder is 65. Prefix 57 of the replayed 135 is outside both
+sets and stays at 51.
 """
 
 from __future__ import annotations
@@ -75,8 +76,8 @@ def test_pure_join_closure_is_finite_unsolved_and_forces_two_paid_moves():
     assert pack_state(opening) in keys
     assert len(keys) == 4274
     assert paid_nonjoin_bump(opening) == 2
-    assert admissible_remaining(opening) == 63
-    assert known_stock_remaining(opening) == 63
+    assert admissible_remaining(opening) == 65
+    assert known_stock_remaining(opening) == 65
 
     seen = {pack_state(opening)}
     queue = deque([opening])

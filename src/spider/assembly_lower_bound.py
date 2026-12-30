@@ -64,6 +64,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from spider.engine import SpiderState
 from spider.paid_nonjoin import paid_nonjoin_bump
+from spider.tight_residual import tight_residual
 from spider.research_actions import foundation_suits, stock_rows
 from spider.structural_analysis import SUITS
 
@@ -410,7 +411,8 @@ def known_stock_remaining(state: SpiderState) -> int:
     can land on an available same-suit target. With an empty stock this
     is the existing stock-empty assembly bound. Deal 4925153 adds two
     paid non-joins on the pure suit-join closure and one after a single
-    paid non-join.
+    paid non-join. A finite tight set of this deal adds two at its core
+    and one on the positions one slack unit further out.
     """
 
     from spider.planner.lower_bounds import compute_solution_lower_bound
@@ -426,7 +428,7 @@ def known_stock_remaining(state: SpiderState) -> int:
             raw = int(base.h_admissible)
         else:
             raw = deals + max(reveal_extra, int(detail["extra_tableau"]))
-    return raw + paid_nonjoin_bump(state)
+    return raw + paid_nonjoin_bump(state) + tight_residual(state)
 
 
 def completion_key(state: SpiderState, g: int, *, detail: Optional[dict] = None) -> Optional[tuple]:

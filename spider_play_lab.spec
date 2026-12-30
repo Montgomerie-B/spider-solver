@@ -3,6 +3,7 @@
 datas = [
     ('deals/4925153.txt', 'deals'),
     ('deals/4925153_one_nonjoin.packs', 'deals'),
+    ('deals/4925153_tight_residual.packs', 'deals'),
     ('solutions/4925153_canonical.moves', 'solutions'),
     ('solutions/4925153_autonomous_185.moves', 'solutions'),
     ('solutions/4925153_cold_164.moves', 'solutions'),
