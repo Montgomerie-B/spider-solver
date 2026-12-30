@@ -2,6 +2,7 @@
 # Mutable campaigns stay in per-user application data, not in this folder.
 datas = [
     ('deals/4925153.txt', 'deals'),
+    ('deals/4925153_one_nonjoin.packs', 'deals'),
     ('solutions/4925153_canonical.moves', 'solutions'),
     ('solutions/4925153_autonomous_185.moves', 'solutions'),
     ('solutions/4925153_cold_164.moves', 'solutions'),

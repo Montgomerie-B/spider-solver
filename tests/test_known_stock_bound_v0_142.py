@@ -106,18 +106,17 @@ def test_full_deal_opening_adds_the_known_stock_residue():
             "suit_lb": 24,
             "feasible": True,
         }
-    assert known_stock_remaining(opening) == 62
-    assert admissible_remaining(opening) == 62
+    assert known_stock_remaining(opening) == 63
+    assert admissible_remaining(opening) == 63
     assert "stock_rows(state) == 0" in inspect.getsource(admissible_remaining)
     # Crediting all 50 dealt cards leaves h=51, which first loses to a
     # verified 172 at g=121. Available targets cut that credit to 40.
-    # The pure suit-join closure adds one paid non-join, so the live
-    # opening remainder is 62 and loses to a verified 172 at g=110.
-    # Reveal-only h=5 still cannot.
+    # Two paid non-joins raise the live opening remainder to 63, so it
+    # loses to a verified 172 at g=109. Reveal-only h=5 still cannot.
     assert proof_prune(120, 51, 172) is False
     assert proof_prune(121, 51, 172) is True
-    assert proof_prune(109, 62, 172) is False
-    assert proof_prune(110, 62, 172) is True
+    assert proof_prune(108, 63, 172) is False
+    assert proof_prune(109, 63, 172) is True
     assert proof_prune(121, 5, 172) is False
 
 

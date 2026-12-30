@@ -29,8 +29,8 @@ def admissible_remaining(state: SpiderState) -> int:
     may add the known-stock join residue. That residue credits a future
     deal card only when the card can land on an available same-suit
     target, and it never exceeds the stock-empty figure once the stock
-    is gone. Deal 4925153's pure suit-join closure adds one paid non-join
-    while the position remains inside that closure.
+    is gone. Deal 4925153 adds two paid non-joins on its pure suit-join
+    closure, and one on the positions reached by a single paid non-join.
     """
 
     bound = int(compute_solution_lower_bound(state).h_admissible)

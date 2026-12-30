@@ -1,15 +1,17 @@
-"""One paid non-join forced by the pure suit-join closure of deal 4925153.
+"""Two paid non-joins forced on deal 4925153.
 
 Same-suit joins, stock deals, and free whole-column moves to an empty
 column stay inside a finite set of positions reached from that opening.
-The set contains no solved position, so every win pays for at least one
-off-suit move or costly empty-column move before it leaves the set.
+One paid non-join, followed by those same moves, stays inside a second
+finite set. Neither set contains a solved position or a foundation, so
+every win pays for two off-suit moves or costly empty-column moves before
+it can remove a suit.
 
-That move is not a suit join and it is not a deal. On every position in
-the set the join residue is at least the reveal residue, so the joins and
-deals already counted in the remainder do not include it. The remainder
-therefore rises by 1 on those positions and drops the extra 1 once a line
-leaves the set. Positions of any other deal are absent from the set.
+Those moves are not suit joins and they are not deals. On the pure closure
+the join residue is at least the reveal residue, so the joins and deals
+already counted in the remainder do not include them. The remainder rises
+by 2 there. After one such move it rises by 1. After the second it drops
+the extra charge. Positions of any other deal are absent from both sets.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from spider.rules import MW_RULES, mw_move_cost
 
 _KEYS: Optional[set[bytes]] = None
 _SIGNATURES: Optional[set[tuple]] = None
+_ONE: Optional[set[bytes]] = None
 
 
 def is_closure_action(state: SpiderState, action: tuple) -> bool:
@@ -111,16 +114,49 @@ def _build() -> tuple[set[bytes], set[tuple]]:
     return keys, signatures
 
 
+def one_nonjoin_region() -> set[bytes]:
+    """Packed positions reached by one paid non-join and then closure moves.
+
+    The pure closure is not included. An empty set means the packed file is
+    absent, and the closure then keeps the single-move charge.
+    """
+
+    global _ONE
+    if _ONE is None:
+        _ONE = _load_one_nonjoin()
+    return _ONE
+
+
+def _load_one_nonjoin() -> set[bytes]:
+    path = repo_root() / "deals" / "4925153_one_nonjoin.packs"
+    keys: set[bytes] = set()
+    if not path.is_file():
+        return keys
+    blob = path.read_bytes()
+    if len(blob) < 10 or blob[:4] != b"NJ01":
+        return keys
+    count = int.from_bytes(blob[4:8], "big")
+    width = int.from_bytes(blob[8:10], "big")
+    body = blob[10:]
+    if width <= 0 or len(body) != count * width:
+        return keys
+    for index in range(count):
+        start = index * width
+        keys.add(body[start : start + width])
+    return keys
+
+
 def paid_nonjoin_bump(state: SpiderState) -> int:
-    """1 when this position still owes the forced paid non-join, else 0."""
+    """2, 1, or 0 paid non-joins still forced before a foundation."""
 
     if state.is_solved() or state.foundations or _tableau_and_stock(state) != 104:
         return 0
     global _KEYS, _SIGNATURES
     if _KEYS is None:
         _KEYS, _SIGNATURES = _build()
-    if _signature(state) not in _SIGNATURES:
-        return 0
-    if pack_state(state) not in _KEYS:
-        return 0
-    return 1
+    key = pack_state(state)
+    if _signature(state) in _SIGNATURES and key in _KEYS:
+        return 2 if one_nonjoin_region() else 1
+    if key in one_nonjoin_region():
+        return 1
+    return 0

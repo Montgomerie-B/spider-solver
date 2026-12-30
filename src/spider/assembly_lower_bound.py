@@ -408,8 +408,9 @@ def known_stock_remaining(state: SpiderState) -> int:
     join residue share those deals. They are combined by max, then the
     deals themselves are added. Deal credit counts only placements that
     can land on an available same-suit target. With an empty stock this
-    is the existing stock-empty assembly bound. Deal 4925153 adds one
-    while the position remains in the pure suit-join closure.
+    is the existing stock-empty assembly bound. Deal 4925153 adds two
+    paid non-joins on the pure suit-join closure and one after a single
+    paid non-join.
     """
 
     from spider.planner.lower_bounds import compute_solution_lower_bound
