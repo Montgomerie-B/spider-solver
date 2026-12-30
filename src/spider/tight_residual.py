@@ -1,15 +1,17 @@
-"""One or two moves the previous bound left on a finite tight set.
+"""Up to four moves the previous bound left on a finite tight set.
 
-From the opening of deal 4925153, the edges on which the admissible
-remainder was exactly tight reach 1184 positions. Every edge that leaves
-that set still had at least one point of slack, and none of the tight
-edges was free. Raising the set by one keeps the bound admissible.
-Repeating the closure under that raised bound reaches 5052 positions on
-the same terms. The opening is in the inner set, so its remainder rises
-by 2. Positions outside both sets, including prefix 57 of the replayed
-135, are unchanged.
+From the opening of deal 4925153, edges on which the admissible remainder
+was exactly tight reach 1184 positions. Every leaving edge still had at
+least one point of slack. Closing again under the raised bound, three
+more times, reaches 5052, then 17713, then 56045 positions. Each of those
+closures still excludes a solved position, and each still leaves with at
+least one point of slack, so each rise is admissible. Free moves occur in
+the third and fourth closures. They do not remove the rise: an exact
+position in the closure would have brought a solved position with it.
+The opening is in the inner set, so its remainder rises by 4. Prefix 57
+of the replayed 135 stays outside every closure.
 
-This is not a third forced non-join, and it does not raise the proved
+This is not another forced non-join, and it does not raise the proved
 floor of N minus D.
 """
 
@@ -25,7 +27,7 @@ _TABLE: Optional[dict[bytes, int]] = None
 
 
 def tight_residual(state: SpiderState) -> int:
-    """Extra admissible cost on the proved tight set: 2, 1, or 0."""
+    """Extra admissible cost on the proved tight set: 4, 3, 2, 1, or 0."""
 
     if state.is_solved() or state.foundations or _tableau_and_stock(state) != 104:
         return 0
@@ -69,7 +71,7 @@ def _read() -> dict[bytes, int]:
     for index in range(count):
         start = index * stride
         extra = body[start]
-        if extra not in (1, 2):
+        if extra < 1 or extra > 4:
             return {}
         table[bytes(body[start + 1 : start + 1 + width])] = extra
     if len(table) != count:

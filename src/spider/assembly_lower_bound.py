@@ -411,8 +411,8 @@ def known_stock_remaining(state: SpiderState) -> int:
     can land on an available same-suit target. With an empty stock this
     is the existing stock-empty assembly bound. Deal 4925153 adds two
     paid non-joins on the pure suit-join closure and one after a single
-    paid non-join. A finite tight set of this deal adds two at its core
-    and one on the positions one slack unit further out.
+    paid non-join. A finite tight set of this deal adds four at its core
+    and one less on each of the three closures around that core.
     """
 
     from spider.planner.lower_bounds import compute_solution_lower_bound

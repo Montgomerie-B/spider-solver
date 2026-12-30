@@ -237,7 +237,7 @@ def test_opening_bound_stays_the_deal_figure():
     # Deal-and-reveal component stays 5. The known-stock residue, with
     # deal credit limited to cards that can join, raises the remainder.
     # Raw assembly stays behind this guard.
-    assert admissible_remaining(opening) == 65
+    assert admissible_remaining(opening) == 67
     source = inspect.getsource(admissible_remaining)
     assert "stock_rows(state) == 0" in source
 

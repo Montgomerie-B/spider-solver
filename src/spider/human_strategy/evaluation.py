@@ -32,8 +32,8 @@ def admissible_remaining(state: SpiderState) -> int:
     target, and it never exceeds the stock-empty figure once the stock
     is gone. Deal 4925153 adds two paid non-joins on its pure suit-join
     closure, and one on the positions reached by a single paid non-join.
-    A finite tight set of this deal adds two at its core and one on the
-    positions one slack unit further out.
+    A finite tight set of this deal adds four at its core and one less on
+    each of the three closures around that core.
     """
 
     bound = int(compute_solution_lower_bound(state).h_admissible)
