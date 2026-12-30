@@ -10,6 +10,7 @@ from typing import Optional
 
 from spider.assembly_lower_bound import known_stock_remaining, stock_empty_assembly_h
 from spider.engine import SpiderState
+from spider.paid_nonjoin import paid_nonjoin_bump
 from spider.metrics import Action, format_action
 from spider.planner.lower_bounds import compute_solution_lower_bound
 from spider.planner.space_lifecycle import empty_count
@@ -28,13 +29,14 @@ def admissible_remaining(state: SpiderState) -> int:
     may add the known-stock join residue. That residue credits a future
     deal card only when the card can land on an available same-suit
     target, and it never exceeds the stock-empty figure once the stock
-    is gone.
+    is gone. Deal 4925153's pure suit-join closure adds one paid non-join
+    while the position remains inside that closure.
     """
 
     bound = int(compute_solution_lower_bound(state).h_admissible)
     if stock_rows(state) == 0:
         bound = max(bound, int(stock_empty_assembly_h(state, 0)))
-        return bound
+        return bound + paid_nonjoin_bump(state)
     return max(bound, int(known_stock_remaining(state)))
 
 
