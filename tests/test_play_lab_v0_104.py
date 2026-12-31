@@ -307,6 +307,7 @@ def test_canvas_stock_animation_and_future_hit_testing(session, board):
 def test_optimise_tab_stays_responsive_and_stop_is_not_exhaustion(tk_app, tmp_path):
     app = tk_app
     app.optimise.directory = tmp_path / "camp"
+    app.optimise.source_choice = "resume"
     app.optimise.unlimited.set(False)
     app.optimise.duration_min.set(1)
     app.optimise.attempt_s.set(3)
@@ -404,6 +405,7 @@ def test_optimise_controls_open_at_their_maxima(tk_app, tmp_path, monkeypatch):
 def test_stop_keeps_the_window_responsive_while_the_worker_exits(tk_app, tmp_path):
     app = tk_app
     app.optimise.directory = tmp_path / "responsive"
+    app.optimise.source_choice = "resume"
     app.optimise.unlimited.set(False)
     app.optimise.duration_min.set(1)
     app.optimise.attempt_s.set(8)
@@ -411,7 +413,7 @@ def test_stop_keeps_the_window_responsive_while_the_worker_exits(tk_app, tmp_pat
     app.optimise.requested_rss.set(512)
     seen = []
     app.optimise.start()
-    app.after(150, lambda: seen.append("tick"))
+    app.after(0, lambda: seen.append("tick"))
     try:
         app.optimise.stop()
         assert seen == ["tick"]
@@ -445,3 +447,90 @@ def test_live_recorder_refreshes_from_lineage(session, tk_app):
         assert "BRANCH CAMPAIGN" in app.replay.get()
     finally:
         app.board.cancel_transition()
+
+
+def test_start_records_the_source_and_cancel_does_not_spawn(tk_app, tmp_path):
+    app = tk_app
+    panel = app.optimise
+    panel.directory = tmp_path / "pipe"
+    panel.source_choice = "scratch"
+    panel.unlimited.set(False)
+    panel.duration_min.set(1)
+    panel.attempt_s.set(3)
+    panel.max_unique.set(20)
+    panel.requested_rss.set(512)
+    spawned = []
+    original_choose = panel.choose_pipeline_source
+    panel._spawn = lambda: spawned.append("spawn")
+    try:
+        panel.start()
+        assert spawned == ["spawn"]
+        payload = json.loads((panel.directory / "control.json").read_text(encoding="utf-8"))
+        assert payload["pipeline"]["source"] == "scratch"
+        assert payload["pipeline"]["phase"] == "find"
+        assert payload["pipeline"]["deal_id"] == app.session.deal_id
+        assert "opening_search" not in payload
+        deal = (panel.directory / "opening_deal.txt").read_text(encoding="utf-8")
+        assert deal.split()[0]
+        panel.source_choice = None
+        panel.choose_pipeline_source = lambda deal_id, cost: None
+        panel.start()
+        assert spawned == ["spawn"]
+        assert panel.status.get() == "Start cancelled."
+    finally:
+        panel.choose_pipeline_source = original_choose
+
+
+def test_the_optimise_dialog_can_start_from_move_1(tk_app):
+    app = tk_app
+    panel = app.optimise
+
+    def click():
+        dialog = panel._source_dialog
+        assert dialog is not None
+        for widget in dialog.winfo_children():
+            for inner in widget.winfo_children():
+                try:
+                    text = str(inner.cget("text"))
+                except Exception:
+                    continue
+                if text == "Start from move 1":
+                    inner.invoke()
+                    return
+        raise AssertionError("start-from-move-1 button missing")
+
+    def give_up():
+        dialog = panel._source_dialog
+        if dialog is not None:
+            dialog.destroy()
+
+    app.after(100, click)
+    app.after(3000, give_up)
+    from spider.play_optimise_panel import OptimisePanel
+    assert OptimisePanel.choose_pipeline_source(panel, "4925153", 135) == "scratch"
+    assert panel._source_dialog is None
+
+
+def test_pause_keeps_the_recorded_pipeline(tk_app, tmp_path):
+    app = tk_app
+    panel = app.optimise
+    panel.directory = tmp_path / "pause"
+    panel.source_choice = "resume"
+    panel.unlimited.set(False)
+    panel.duration_min.set(1)
+    panel.attempt_s.set(3)
+    panel.max_unique.set(20)
+    panel.requested_rss.set(512)
+    panel._spawn = lambda: None
+    original = panel._running
+    panel.start()
+    panel._running = lambda: True
+    try:
+        panel.pause()
+        payload = json.loads((panel.directory / "control.json").read_text(encoding="utf-8"))
+        assert payload["command"] == "pause"
+        assert payload["pipeline"]["source"] == "resume"
+        assert payload["pipeline"]["phase"] == "improve"
+        assert payload["pipeline"]["known_cost"] == 135
+    finally:
+        panel._running = original

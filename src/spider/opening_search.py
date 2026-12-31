@@ -2,7 +2,8 @@
 
 The 4925153 widener is a different entry. This search does not play a
 published route. A replayed cost, when the file is on disk, is only a
-ceiling. A time, unique, or memory stop is not a proof.
+ceiling. An explicit incumbent can lower that ceiling and cannot raise it.
+A time, unique, or memory stop is not a proof.
 """
 
 from __future__ import annotations
@@ -158,13 +159,25 @@ def run_opening_campaign(campaign, opening: dict, settings: dict) -> int:
         f"Opening search from move 1 for deal {deal_id}. "
         "The packaged 140 seed is not used."
     )
-    incumbent = replayed_incumbent_cost(deal_id)
+    replayed = replayed_incumbent_cost(deal_id)
+    explicit = opening.get("incumbent_cost")
+    incumbent = replayed
+    if explicit is not None:
+        explicit = int(explicit)
+        incumbent = explicit if incumbent is None else min(int(incumbent), explicit)
     if incumbent is not None:
-        campaign.log(
-            f"Replayed incumbent {incumbent} sets the proof ceiling to {incumbent - 1}. "
-            "A finished search with no win would prove that no cheaper game exists. "
-            "A time, unique, or memory stop does not."
-        )
+        if replayed is not None and int(incumbent) == int(replayed):
+            campaign.log(
+                f"Replayed incumbent {incumbent} sets the proof ceiling to {incumbent - 1}. "
+                "A finished search with no win would prove that no cheaper game exists. "
+                "A time, unique, or memory stop does not."
+            )
+        else:
+            campaign.log(
+                f"Incumbent {incumbent} sets the proof ceiling to {incumbent - 1}. "
+                "A finished search with no win would prove that no cheaper game exists. "
+                "A time, unique, or memory stop does not."
+            )
     chosen = campaign.campaign["settings"]
     resources = campaign.campaign["resources"]
     spill = campaign.directory / "opening" / "frontier.sqlite"

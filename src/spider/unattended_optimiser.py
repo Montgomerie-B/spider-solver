@@ -746,7 +746,7 @@ class OptimiserCampaign:
         payload = {
             "schema": SCHEMA,
             "phase": self.campaign.get("phase"),
-            "deal_id": DEAL_ID,
+            "deal_id": self.campaign.get("deal_id") or DEAL_ID,
             "incumbent_g": self.campaign.get("incumbent_g"),
             "ceiling": self.campaign.get("ceiling"),
             "best": self.campaign.get("best"),
@@ -1228,23 +1228,15 @@ def recover_campaign(directory: Path, *, requested_stop: bool) -> dict:
     return campaign.campaign
 
 
-def supervise(directory: Path) -> int:
-    campaign = OptimiserCampaign(directory)
-    campaign.load()
-    control = read_control(campaign.directory)
-    opening = control.get("opening_search")
-    if isinstance(opening, dict) and opening.get("deal_path"):
-        from spider.opening_search import run_opening_campaign
+def run_route_widener(campaign: OptimiserCampaign) -> str:
+    """Widen prefixes of the authenticated 4925153 route.
 
-        try:
-            return run_opening_campaign(campaign, opening, control.get("settings") or {})
-        except Exception:
-            campaign.campaign["phase"] = "failed"
-            try:
-                campaign.log("Opening search failed.\n" + traceback.format_exc())
-            except OSError:
-                return 1
-            return 1
+    ``exhausted`` means every prefix inside the ceiling has a finished
+    frontier. That is not a claim that move 1 was searched. ``capped`` means
+    the queue stopped on repeated limits. ``stopped``, ``expired``, and
+    ``failed`` leave the proof search unstarted.
+    """
+
     try:
         campaign.recover_running(requested_stop=False)
         campaign.campaign["phase"] = "planning"
@@ -1256,7 +1248,7 @@ def supervise(directory: Path) -> int:
             if command == "stop":
                 campaign.campaign["phase"] = "stopped"
                 campaign.log("Stop requested. No further job will start.")
-                return 0
+                return "stopped"
             if command == "run" and not control.get("run_started_at"):
                 control["run_started_at"] = time.time()
                 atomic_write_json(campaign.directory / "control.json", control)
@@ -1272,7 +1264,7 @@ def supervise(directory: Path) -> int:
             if campaign.run_expired(control):
                 campaign.campaign["phase"] = "finished"
                 campaign.log("Campaign duration elapsed. No further job started.")
-                return 0
+                return "expired"
             settings = control.get("settings") or {}
             campaign.apply_settings(settings)
             campaign.ensure_queue()
@@ -1292,9 +1284,9 @@ def supervise(directory: Path) -> int:
                 campaign.campaign["phase"] = "finished"
                 if unlimited:
                     campaign.log(EXHAUSTED_ROUTE_TEXT)
-                else:
-                    campaign.log("No distinct useful job remains. Identical capped work was not repeated.")
-                return 0
+                    return "exhausted"
+                campaign.log("No distinct useful job remains. Identical capped work was not repeated.")
+                return "capped"
             try:
                 document = campaign.execute(job)
             except Exception as exc:
@@ -1306,8 +1298,34 @@ def supervise(directory: Path) -> int:
         try:
             campaign.log("Supervisor failed.\n" + traceback.format_exc())
         except OSError:
+            return "failed"
+        return "failed"
+
+
+def supervise(directory: Path) -> int:
+    campaign = OptimiserCampaign(directory)
+    campaign.load()
+    control = read_control(campaign.directory)
+    pipeline = control.get("pipeline")
+    if isinstance(pipeline, dict) and pipeline.get("deal_path"):
+        from spider.optimise_pipeline import run_pipeline
+
+        return run_pipeline(campaign, pipeline)
+    opening = control.get("opening_search")
+    if isinstance(opening, dict) and opening.get("deal_path"):
+        from spider.opening_search import run_opening_campaign
+
+        try:
+            return run_opening_campaign(campaign, opening, control.get("settings") or {})
+        except Exception:
+            campaign.campaign["phase"] = "failed"
+            try:
+                campaign.log("Opening search failed.\n" + traceback.format_exc())
+            except OSError:
+                return 1
             return 1
-        return 1
+    outcome = run_route_widener(campaign)
+    return 1 if outcome == "failed" else 0
 
 
 def best_moves_path(directory: Path) -> Optional[Path]:

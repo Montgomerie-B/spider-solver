@@ -12,6 +12,7 @@ from spider.app_paths import repo_root
 from spider.autonomous_solve_campaign import atomic_write_json
 from spider.packaged_runtime import ABSOLUTE_IDENTITY_CAP, load_manifest, resource_report
 from spider.opening_search import has_verified_incumbent
+from spider.optimise_pipeline import initial_phase, known_solution_cost
 from spider.unattended_optimiser import (
     best_moves_path,
     coerce_run_start,
@@ -113,9 +114,10 @@ class OptimisePanel:
         self.max_unique = tk.IntVar(value=int(_env_float("SPIDER_PLAY_LAB_MAX_UNIQUE", ABSOLUTE_IDENTITY_CAP)))
         self.requested_rss = tk.DoubleVar(value=_env_float("SPIDER_PLAY_LAB_RSS_MB", DEFAULT_RSS_MB))
         self.status = tk.StringVar(
-            value="Idle. Unlimited widening inside the best route. One worker."
-            if self.unlimited.get() else "Idle. Deal 4925153 only. One worker."
+            value="Idle. Start asks whether to resume a known solution or search from move 1."
         )
+        self.source_choice = None
+        self._source_dialog = None
         self.best = tk.StringVar(value="Best 140 · target 139")
         self.job = tk.StringVar(value="No job yet")
         self.resources = tk.StringVar(value="")
@@ -248,6 +250,7 @@ class OptimisePanel:
         *,
         started: float | None = None,
         opening_search: dict | None = None,
+        pipeline: dict | None = None,
     ) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         current = read_json(self._control_path())
@@ -258,9 +261,83 @@ class OptimisePanel:
             "run_started_at": started,
             "settings": self._settings(),
         }
+        if pipeline is not None:
+            payload["pipeline"] = pipeline
+        elif isinstance(current.get("pipeline"), dict):
+            payload["pipeline"] = current["pipeline"]
         if opening_search is not None:
             payload["opening_search"] = opening_search
+        elif pipeline is None and isinstance(current.get("opening_search"), dict):
+            payload["opening_search"] = current["opening_search"]
         atomic_write_json(self._control_path(), payload)
+
+    def _known_cost(self, deal_id: str) -> int | None:
+        state = read_json(self.directory / "state.json")
+        campaign = read_json(self.directory / "campaign.json")
+        best = None
+        for payload in (state, campaign):
+            recorded = str(payload.get("deal_id") or "")
+            if recorded and recorded != str(deal_id):
+                continue
+            claimed = payload.get("best") or {}
+            if claimed.get("verified") and claimed.get("g") is not None:
+                g = int(claimed["g"])
+                if best is None or g < best:
+                    best = g
+        merged = {"best": {"verified": True, "g": best}} if best is not None else {}
+        return known_solution_cost(deal_id, merged)
+
+    def choose_pipeline_source(self, deal_id: str, known_cost: int) -> str | None:
+        """Ask whether to resume the verified game or search from move 1."""
+
+        import tkinter as tk
+        from tkinter import ttk
+
+        chosen = {"value": None}
+        dialog = tk.Toplevel(self.app)
+        self._source_dialog = dialog
+        dialog.title("Optimise")
+        dialog.transient(self.app)
+        dialog.resizable(False, False)
+        ttk.Label(
+            dialog,
+            text=(
+                f"Deal {deal_id} has a verified {int(known_cost)}-move solution.\n\n"
+                "Resume widens that route, then runs the proof search.\n"
+                "Start from move 1 looks for a new game first. "
+                "A worse game does not replace this solution."
+            ),
+            wraplength=440,
+            justify="left",
+        ).pack(padx=12, pady=(12, 8))
+        buttons = ttk.Frame(dialog)
+        buttons.pack(pady=(0, 12))
+
+        def pick(value: str | None) -> None:
+            chosen["value"] = value
+            dialog.destroy()
+
+        ttk.Button(
+            buttons, text=f"Resume from {int(known_cost)}", command=lambda: pick("resume"),
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            buttons, text="Start from move 1", command=lambda: pick("scratch"),
+        ).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Cancel", command=lambda: pick(None)).pack(side="left", padx=4)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+        dialog.grab_set()
+        dialog.update_idletasks()
+        self.app.wait_window(dialog)
+        self._source_dialog = None
+        return chosen["value"]
+
+    def _resolve_source(self, deal_id: str, known: int | None) -> str | None:
+        if known is None:
+            return "scratch"
+        forced = self.source_choice
+        if forced in {"resume", "scratch"}:
+            return str(forced)
+        return self.choose_pipeline_source(deal_id, int(known))
 
     def _spawn(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -284,38 +361,54 @@ class OptimisePanel:
             self._schedule()
             return
         session = getattr(self.app, "session", None)
-        deal_id = None if session is None else str(session.deal_id)
-        opening = bool(deal_id) and not has_verified_incumbent(deal_id)
-        if opening:
+        deal_id = None if session is None else str(getattr(session, "deal_id", "") or "")
+        if not deal_id or session is None:
+            if (self.directory / "campaign.json").is_file():
+                recover_campaign(self.directory, requested_stop=False)
+            self._write_control("run", started=time.time())
+            self._spawn()
+            self.status.set("Worker started. Replay and window controls stay available.")
+            self._schedule()
+            return
+        known = self._known_cost(deal_id)
+        source = self._resolve_source(deal_id, known)
+        if source is None:
+            self.status.set("Start cancelled.")
+            return
+        if not has_verified_incumbent(deal_id):
             self.directory = _campaign_directory(None).parent / str(deal_id)
             self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(parents=True, exist_ok=True)
         if (self.directory / "campaign.json").is_file():
             recover_campaign(self.directory, requested_stop=False)
-        if opening:
-            deal_path = self.directory / "opening_deal.txt"
-            deal_path.write_text(
-                " ".join(str(card) for card in session.cards),
-                encoding="utf-8",
-            )
-            self._write_control(
-                "run",
-                started=time.time(),
-                opening_search={
-                    "deal_id": deal_id,
-                    "deal_path": str(deal_path),
-                    "cost_ceiling": 300,
-                },
-            )
-        else:
-            self._write_control("run", started=time.time())
+        deal_path = self.directory / "opening_deal.txt"
+        deal_path.write_text(
+            " ".join(str(card) for card in session.cards),
+            encoding="utf-8",
+        )
+        pipeline = {
+            "deal_id": deal_id,
+            "deal_path": str(deal_path),
+            "source": source,
+            "phase": initial_phase(source),
+            "known_cost": known,
+            "cost_ceiling": 300,
+        }
+        self._write_control("run", started=time.time(), pipeline=pipeline)
         self._spawn()
-        if opening:
+        if source == "scratch":
             self.status.set(
-                f"Opening search for {deal_id}. "
-                "A time, unique, or memory stop is not a proof."
+                f"Searching {deal_id} from move 1. "
+                "A worse game does not replace a verified solution. "
+                "The best route is then widened, and the proof search follows. "
+                "A cap is not a proof."
             )
         else:
-            self.status.set("Worker started. Replay and window controls stay available.")
+            self.status.set(
+                f"Resuming the {known}-move solution for {deal_id}. "
+                "That route is widened, then the proof search runs. "
+                "A cap is not a proof."
+            )
         self._schedule()
 
     def pause(self) -> None:
