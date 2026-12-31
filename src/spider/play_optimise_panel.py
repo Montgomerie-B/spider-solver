@@ -375,9 +375,16 @@ class OptimisePanel:
         if source is None:
             self.status.set("Start cancelled.")
             return
-        if not has_verified_incumbent(deal_id):
+        if not has_verified_incumbent(deal_id) and source != "scratch":
             self.directory = _campaign_directory(None).parent / str(deal_id)
-            self.directory.mkdir(parents=True, exist_ok=True)
+        home = self.directory
+        scratch_name = f"{deal_id}-scratch"
+        if home.name == scratch_name:
+            home = home.with_name(str(deal_id))
+        if source == "scratch":
+            self.directory = home.with_name(scratch_name)
+        else:
+            self.directory = home
         self.directory.mkdir(parents=True, exist_ok=True)
         if (self.directory / "campaign.json").is_file():
             recover_campaign(self.directory, requested_stop=False)
@@ -391,16 +398,15 @@ class OptimisePanel:
             "deal_path": str(deal_path),
             "source": source,
             "phase": initial_phase(source),
-            "known_cost": known,
+            "known_cost": None if source == "scratch" else known,
             "cost_ceiling": 300,
         }
         self._write_control("run", started=time.time(), pipeline=pipeline)
         self._spawn()
         if source == "scratch":
             self.status.set(
-                f"Searching {deal_id} from move 1 until a game is found. "
-                "A memory stop keeps that search going. "
-                "A verified solution is not used before that game."
+                f"Searching {deal_id} from move 1 until it finds its own game. "
+                "No stored solution is used. That game becomes the route."
             )
         else:
             self.status.set(
@@ -527,10 +533,7 @@ class OptimisePanel:
         ceiling = state.get("ceiling", 139)
         phase = state.get("phase") or "idle"
         if phase == "finding":
-            self.best.set(
-                f"Searching from move 1. No game from this search yet. "
-                f"Verified {incumbent} is not in the search."
-            )
+            self.best.set("Searching from move 1. No stored game is in this search.")
         else:
             self.best.set(
                 f"Best {incumbent} · target {ceiling} · hash {str(best.get('path_hash16') or '')[:16]}"
@@ -552,8 +555,8 @@ class OptimisePanel:
         alive = self._running()
         if phase == "finding":
             self.status.set(
-                "Searching from move 1 until a game is found. "
-                "A verified route is not in this search."
+                "Searching from move 1 until this run finds its own game. "
+                "No stored solution is in this search."
             )
         else:
             self.status.set(f"{phase} · worker {'running' if alive else 'stopped'}")

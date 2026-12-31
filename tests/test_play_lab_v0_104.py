@@ -469,6 +469,7 @@ def test_start_records_the_source_and_cancel_does_not_spawn(tk_app, tmp_path):
         assert payload["pipeline"]["source"] == "scratch"
         assert payload["pipeline"]["phase"] == "find"
         assert payload["pipeline"]["deal_id"] == app.session.deal_id
+        assert payload["pipeline"]["known_cost"] is None
         assert "opening_search" not in payload
         deal = (panel.directory / "opening_deal.txt").read_text(encoding="utf-8")
         assert deal.split()[0]

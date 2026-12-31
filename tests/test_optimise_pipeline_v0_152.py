@@ -171,10 +171,11 @@ def test_resume_skips_the_finder_and_proves_after_the_route_is_exhausted(tmp_pat
     assert "The proof search now starts from move 1" in activity
 
 
-def test_a_worse_scratch_find_still_proves_under_the_135(tmp_path, monkeypatch):
+def test_a_scratch_find_optimises_its_own_game_and_ignores_the_135(tmp_path, monkeypatch):
     from spider.optimise_pipeline import run_pipeline
 
     def find(*args, **kwargs):
+        assert kwargs.get("replayed_cost") is None
         return {
             "stop_reason": "solved",
             "solved": True,
@@ -182,14 +183,15 @@ def test_a_worse_scratch_find_still_proves_under_the_135(tmp_path, monkeypatch):
             "solution_actions": [("deal",)],
             "proof": False,
             "found_ceiling": 157,
-            "proof_ceiling": 134,
-            "ceiling_kind": "replayed_incumbent",
+            "proof_ceiling": 157,
+            "ceiling_kind": "found_game",
         }
 
-    def widen(campaign):
-        return "exhausted"
-
     seen = {}
+
+    def widen(campaign, isolated_moves=None, deal_path=None):
+        seen["isolated_moves"] = None if isolated_moves is None else Path(isolated_moves)
+        return "exhausted"
 
     def prove(campaign, opening, settings):
         seen["opening"] = dict(opening)
@@ -211,11 +213,18 @@ def test_a_worse_scratch_find_still_proves_under_the_135(tmp_path, monkeypatch):
     before = SOLUTION_135.read_bytes()
     code = run_pipeline(campaign, pipeline)
     assert code == 0
-    assert seen["opening"]["incumbent_cost"] == 135
-    assert not (campaign.directory / "verified" / "4925153_assisted_158.moves").exists()
+    assert seen["opening"]["incumbent_cost"] == 158
+    assert seen["opening"]["ignore_replayed"] is True
+    found = campaign.directory / "verified" / "4925153_assisted_158.moves"
+    assert found.is_file()
+    assert seen["isolated_moves"] == found
+    assert not (campaign.directory / "verified" / "4925153_assisted_135.moves").exists()
     assert SOLUTION_135.read_bytes() == before
+    assert not (ROOT / "solutions" / "4925153_assisted_158.moves").exists()
     activity = "\n".join(campaign.campaign["activity"])
-    assert "The replayed 135 stays the route." in activity
+    assert "No stored solution was loaded." in activity
+    assert "replayed" not in activity
+    assert "135" not in activity
 
 
 def test_a_memory_stop_keeps_searching_until_a_game(tmp_path, monkeypatch):
@@ -249,8 +258,9 @@ def test_a_memory_stop_keeps_searching_until_a_game(tmp_path, monkeypatch):
             "ceiling_kind": "replayed_incumbent",
         }
 
-    def widen(campaign):
+    def widen(campaign, isolated_moves=None, deal_path=None):
         calls["widen"] += 1
+        calls["isolated"] = isolated_moves is not None
         return "exhausted"
 
     def prove(campaign, opening, settings):
@@ -273,10 +283,13 @@ def test_a_memory_stop_keeps_searching_until_a_game(tmp_path, monkeypatch):
     assert code == 0
     assert calls["find"] == 2
     assert calls["widen"] == 1
+    assert calls["isolated"] is True
     activity = "\n".join(campaign.campaign["activity"])
     assert "The stored frontier continues." in activity
-    assert activity.index("The stored frontier continues.") < activity.index("Widening prefixes")
-    assert not (campaign.directory / "verified" / "4925153_assisted_158.moves").exists()
+    assert activity.index("The stored frontier continues.") < activity.index("Widening the game found from move 1")
+    assert (campaign.directory / "verified" / "4925153_assisted_158.moves").is_file()
+    assert not (ROOT / "solutions" / "4925153_assisted_158.moves").exists()
+    assert "135" not in activity
 
 
 def test_capped_widening_does_not_start_the_proof_search(tmp_path, monkeypatch):
@@ -318,3 +331,38 @@ def test_the_panel_does_not_import_the_finder():
     assert any(
         module.endswith("optimise_pipeline") for module in modules(Path(panel.__file__))
     )
+
+
+def test_a_scratch_route_does_not_load_stored_games(tmp_path, monkeypatch):
+    from spider.optimise_pipeline import install_isolated_route
+
+    def stored_routes(*args, **kwargs):
+        raise AssertionError("scratch must not load a stored route")
+
+    def fake_auth(opening, path, **kwargs):
+        return {
+            "label": "found",
+            "g": 180,
+            "path_hash16": "abc123",
+            "actions": [("deal",)],
+            "foundations": 8,
+        }
+
+    monkeypatch.setattr("spider.packaged_runtime.load_optimiser_routes", stored_routes)
+    monkeypatch.setattr("spider.incumbent_suffix.authenticate_moves_path", fake_auth)
+    campaign = _campaign(tmp_path, "isolated")
+    deal = tmp_path / "deal.txt"
+    deal.write_text("marker\n", encoding="utf-8")
+    moves = tmp_path / "found.moves"
+    moves.write_text("# marker\n", encoding="utf-8")
+    monkeypatch.setattr("spider.deal.load_deal", lambda path: ["marker"])
+    from spider.engine import SpiderState
+
+    monkeypatch.setattr(SpiderState, "from_cards", staticmethod(lambda cards: object()))
+    install_isolated_route(campaign, moves, deal)
+    assert campaign.campaign["incumbent_g"] == 180
+    assert campaign.campaign["ceiling"] == 179
+    assert campaign.campaign["best"]["source"] == "find"
+    assert len(campaign.routes) == 1
+    assert campaign.routes[0]["g"] == 180
+    assert campaign.isolated is True

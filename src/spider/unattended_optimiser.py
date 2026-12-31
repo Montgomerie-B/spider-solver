@@ -882,6 +882,8 @@ class OptimiserCampaign:
         return [route for route, _path in restored]
 
     def _publish_dialog_copy(self, route: dict, path: Path) -> None:
+        if getattr(self, "isolated", False):
+            return
         status = publish_verified_moves(path, self.dialog_directory)
         if status == "written":
             self.log(f"Copied verified {route['g']} into the load dialog as {path.name}.")
@@ -1228,20 +1230,34 @@ def recover_campaign(directory: Path, *, requested_stop: bool) -> dict:
     return campaign.campaign
 
 
-def run_route_widener(campaign: OptimiserCampaign) -> str:
+def run_route_widener(
+    campaign: OptimiserCampaign,
+    *,
+    isolated_moves: Optional[Path] = None,
+    deal_path: Optional[Path] = None,
+) -> str:
     """Widen prefixes of the authenticated 4925153 route.
 
     ``exhausted`` means every prefix inside the ceiling has a finished
     frontier. That is not a claim that move 1 was searched. ``capped`` means
     the queue stopped on repeated limits. ``stopped``, ``expired``, and
     ``failed`` leave the proof search unstarted.
+
+    ``isolated_moves`` widens that found game and does not load a stored route.
     """
 
     try:
         campaign.recover_running(requested_stop=False)
         campaign.campaign["phase"] = "planning"
         campaign.write_state()
-        campaign.authenticate()
+        if isolated_moves is not None:
+            if deal_path is None:
+                raise ValueError("a found route needs its deal")
+            from spider.optimise_pipeline import install_isolated_route
+
+            install_isolated_route(campaign, Path(isolated_moves), Path(deal_path))
+        else:
+            campaign.authenticate()
         while True:
             control = read_control(campaign.directory)
             command = str(control.get("command") or "stop")

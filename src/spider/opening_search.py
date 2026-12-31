@@ -159,7 +159,7 @@ def run_opening_campaign(campaign, opening: dict, settings: dict) -> int:
         f"Opening search from move 1 for deal {deal_id}. "
         "The packaged 140 seed is not used."
     )
-    replayed = replayed_incumbent_cost(deal_id)
+    replayed = None if opening.get("ignore_replayed") else replayed_incumbent_cost(deal_id)
     explicit = opening.get("incumbent_cost")
     incumbent = replayed
     if explicit is not None:

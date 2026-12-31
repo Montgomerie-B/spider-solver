@@ -2,9 +2,10 @@
 
 The Play Lab button asks, when a verified game exists, whether to resume
 that game or to search from the deal. After that choice the worker runs
-without another question. A found game that costs the same or more as a
-replayed game does not replace it. The proof search proves a minimum only
-when it finishes.
+without another question. A scratch search does not read a stored game.
+The game it finds is the route it improves, and the proof ceiling is that
+cost minus one. A resume search keeps a stored game that costs the same or
+less. The proof search proves a minimum only when it finishes.
 """
 
 from __future__ import annotations
@@ -119,16 +120,32 @@ def stage_replayed_game(campaign, deal_id: str) -> Optional[Path]:
     return destination
 
 
-def store_found_game(campaign, deal_id: str, actions: list, cost: int) -> Optional[Path]:
-    """Keep a from-move-1 game when it is cheaper than the replayed one."""
+def _scratch(pipeline: dict) -> bool:
+    return str(pipeline.get("source") or "") == "scratch"
 
-    replayed = replayed_incumbent_cost(str(deal_id))
-    if replayed is not None and int(cost) >= int(replayed):
-        campaign.log(
-            f"Found a game at {int(cost)}. The replayed {int(replayed)} stays the route. "
-            f"The proof ceiling stays {int(replayed) - 1}."
-        )
-        return None
+
+def store_found_game(
+    campaign,
+    deal_id: str,
+    actions: list,
+    cost: int,
+    *,
+    isolated: bool = False,
+) -> Optional[Path]:
+    """Keep a from-move-1 game.
+
+    A scratch search keeps its own game even when a stored game costs less.
+    A resume search keeps a stored game that costs the same or less.
+    """
+
+    if not isolated:
+        replayed = replayed_incumbent_cost(str(deal_id))
+        if replayed is not None and int(cost) >= int(replayed):
+            campaign.log(
+                f"Found a game at {int(cost)}. The replayed {int(replayed)} stays the route. "
+                f"The proof ceiling stays {int(replayed) - 1}."
+            )
+            return None
     from spider.research_actions import format_moves_text
 
     directory = campaign.directory / "verified"
@@ -144,6 +161,7 @@ def store_found_game(campaign, deal_id: str, actions: list, cost: int) -> Option
             encoding="utf-8",
             newline="\n",
         )
+    campaign.campaign["found_game_path"] = str(path)
     campaign.log(
         f"Found a game at {int(cost)}. It is the route to improve. "
         "This is not a proof that it is minimum."
@@ -172,7 +190,7 @@ def _finder_progress(campaign):
             "Still searching from move 1. "
             f"{int(result.unique)} states, {int(result.expanded)} expanded, "
             f"deepest cost {result.max_g}. No game yet. "
-            "A verified route is not in this search.",
+            "No stored game is in this search.",
             persist=False,
         )
 
@@ -198,7 +216,7 @@ def _run_finder(campaign, pipeline: dict) -> str:
         f"Searching deal {deal_id} from move 1 until a complete game is found. "
         "That game is not a minimum. The admissible remainder is not a prune. "
         "A memory, identity, or time stop stores the frontier and the same search continues. "
-        "A verified route is not used before that game."
+        "No stored game is used before that game."
     )
     stalls = 0
     last_unique = None
@@ -222,7 +240,7 @@ def _run_finder(campaign, pipeline: dict) -> str:
             and int(stored.get("unique") or 0) >= unique_cap
         ):
             unique_cap = min(DISK_IDENTITY_CAP, max(unique_cap + 1, int(stored["unique"]) + 1))
-        replayed = replayed_incumbent_cost(deal_id)
+        replayed = None if _scratch(pipeline) else replayed_incumbent_cost(deal_id)
         found = find_from_opening(
             opening,
             time_limit_s=float(budget["applied_time_limit_s"]),
@@ -244,10 +262,23 @@ def _run_finder(campaign, pipeline: dict) -> str:
             "unique": found.get("unique"),
         }
         if found["solved"]:
-            store_found_game(campaign, deal_id, found["solution_actions"], int(found["solution_g"]))
+            store_found_game(
+                campaign,
+                deal_id,
+                found["solution_actions"],
+                int(found["solution_g"]),
+                isolated=_scratch(pipeline),
+            )
             return "improve"
         reason = str(found.get("stop_reason") or "")
         if reason == "complete":
+            if _scratch(pipeline):
+                campaign.log(
+                    "No game found from move 1 (complete). "
+                    "A stored solution is not used."
+                )
+                _store_phase(campaign, pipeline, "finished")
+                return "finished"
             if replayed is None:
                 campaign.log(
                     "No game found from move 1 (complete). "
@@ -268,15 +299,49 @@ def _run_finder(campaign, pipeline: dict) -> str:
         campaign.log(
             f"The from-move-1 search hit {reason} at {unique} states. "
             "The stored frontier continues. This is not a finished search, "
-            "and a verified route is not used yet."
+            "and no stored game is used yet."
         )
         if stalls >= 2:
             campaign.log(
                 "The from-move-1 search is waiting for memory before it continues. "
-                "The verified route is not used yet."
+                "No stored game is used yet."
             )
             time.sleep(5)
             stalls = 0
+
+
+def install_isolated_route(campaign, moves_path: Path, deal_path: Path) -> None:
+    """Use one found game as the only route. Stored solutions are not loaded."""
+
+    from spider.deal import load_deal
+    from spider.engine import SpiderState
+    from spider.incumbent_suffix import authenticate_moves_path
+
+    opening = SpiderState.from_cards(load_deal(deal_path))
+    route = authenticate_moves_path(
+        opening,
+        Path(moves_path),
+        label="found",
+        root=campaign.root,
+    )
+    route["label"] = str(int(route["g"]))
+    campaign.opening = opening
+    campaign.routes = [route]
+    campaign.isolated = True
+    cost = int(route["g"])
+    campaign.campaign["best"] = {
+        "g": cost,
+        "path": str(moves_path),
+        "path_hash16": route["path_hash16"],
+        "verified": True,
+        "source": "find",
+    }
+    campaign.campaign["incumbent_g"] = cost
+    campaign.campaign["ceiling"] = cost - 1
+    campaign.log(
+        f"The game found from move 1 costs {cost}. "
+        "That game is the route to improve. No stored solution was loaded."
+    )
 
 
 def _run_improve(campaign, pipeline: dict) -> str:
@@ -287,15 +352,33 @@ def _run_improve(campaign, pipeline: dict) -> str:
             "The proof search is the next step for this deal."
         )
         return "prove"
-    stage_replayed_game(campaign, deal_id)
-    campaign.campaign["phase"] = "improving"
-    campaign.log(
-        "Widening prefixes of the best verified route. "
-        "A cheaper replay replaces it. Finishing these prefixes is not a proof of the minimum."
-    )
     from spider.unattended_optimiser import run_route_widener
 
-    outcome = run_route_widener(campaign)
+    if _scratch(pipeline):
+        raw = campaign.campaign.get("found_game_path")
+        if not raw:
+            campaign.log("No game was found from move 1. A stored solution is not used.")
+            return "finished"
+        campaign.campaign["phase"] = "improving"
+        campaign.log(
+            "Widening the game found from move 1. "
+            "No stored solution was loaded. "
+            "A cheaper replay of that game replaces it. "
+            "Finishing these prefixes is not a proof of the minimum."
+        )
+        outcome = run_route_widener(
+            campaign,
+            isolated_moves=Path(raw),
+            deal_path=Path(str(pipeline["deal_path"])),
+        )
+    else:
+        stage_replayed_game(campaign, deal_id)
+        campaign.campaign["phase"] = "improving"
+        campaign.log(
+            "Widening prefixes of the best verified route. "
+            "A cheaper replay replaces it. Finishing these prefixes is not a proof of the minimum."
+        )
+        outcome = run_route_widener(campaign)
     if outcome == "exhausted":
         campaign.log(
             "The widened prefixes are finished. "
@@ -313,17 +396,22 @@ def _run_prove(campaign, pipeline: dict) -> str:
 
     deal_id = str(pipeline["deal_id"])
     found_cost = _found_cost(campaign)
-    incumbent = proof_incumbent(deal_id, found_cost)
-    best = campaign.campaign.get("best") or {}
-    if best.get("verified") and best.get("g") is not None:
-        verified = int(best["g"])
-        incumbent = verified if incumbent is None else min(int(incumbent), verified)
+    if _scratch(pipeline):
+        incumbent = found_cost
+    else:
+        incumbent = proof_incumbent(deal_id, found_cost)
+        best = campaign.campaign.get("best") or {}
+        if best.get("verified") and best.get("g") is not None:
+            verified = int(best["g"])
+            incumbent = verified if incumbent is None else min(int(incumbent), verified)
     campaign.campaign["phase"] = "proving"
     opening = {
         "deal_id": deal_id,
         "deal_path": str(pipeline["deal_path"]),
         "cost_ceiling": int(pipeline.get("cost_ceiling") or OPENING_CEILING),
     }
+    if _scratch(pipeline):
+        opening["ignore_replayed"] = True
     if incumbent is not None:
         opening["incumbent_cost"] = int(incumbent)
     control = read_control(campaign.directory)
