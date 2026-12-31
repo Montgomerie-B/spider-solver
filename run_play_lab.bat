@@ -1,5 +1,5 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-python tools\play_lab.py %*
+py -3 tools\play_lab.py %*
 if errorlevel 1 pause

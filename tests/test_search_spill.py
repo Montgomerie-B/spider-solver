@@ -44,6 +44,14 @@ def _signature(result):
     )
 
 
+def test_a_spilled_search_follows_the_live_working_set(tmp_path, monkeypatch):
+    monkeypatch.setattr("spider.search_kernel.rss_mb", lambda: 9000.0)
+    monkeypatch.setattr("spider.search_kernel.working_set_mb", lambda: 10.0)
+    result = _run(tmp_path / "frontier.sqlite", 12, fraction=0.0)
+    assert result.stop_reason == "unique limit"
+    assert result.unique == 12
+
+
 def test_spilled_search_matches_memory_and_resumes(tmp_path):
     memory = _run(None, 8, fraction=0.72)
     assert memory.stop_reason == "unique limit"

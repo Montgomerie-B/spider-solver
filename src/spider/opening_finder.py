@@ -1,9 +1,9 @@
 """From-move-1 search that stops at the first complete game.
 
-This is not the proof search in ``opening_search``. It does not load a
-replayed incumbent into the search, and a win is not a minimum. The Play
-Lab button for deal 4925153 still widens the authenticated route. A later
-proof search keeps a cheaper replayed game as its ceiling.
+A caller can resume the stored frontier after a memory stop. This is not
+the proof search in ``opening_search``. It does not load a replayed
+incumbent into the search, and a win is not a minimum. A later proof
+search keeps a cheaper replayed game as its ceiling.
 """
 
 from __future__ import annotations
@@ -41,6 +41,9 @@ def find_from_opening(
     cost_ceiling: int = OPENING_CEILING,
     replayed_cost: Optional[int] = None,
     seed: int = 0,
+    spill_dir: Optional[str] = None,
+    spill_rss_fraction: float = 0.50,
+    progress=None,
 ) -> dict:
     """Search from the dealt position and stop at the first solved state.
 
@@ -48,6 +51,8 @@ def find_from_opening(
     admissible remainder is not a prune, and no incumbent is loaded.
     ``replayed_cost`` is consulted only after a replayed win, and only to
     keep a cheaper published game as the advisory proof ceiling.
+    ``spill_dir`` keeps the frontier so a later call continues this search.
+    ``progress(result)`` is telemetry and does not change the search.
     """
 
     found = search_strategy_guided(
@@ -59,6 +64,9 @@ def find_from_opening(
         mode="cold",
         incumbent_cost=None,
         cost_ceiling=int(cost_ceiling),
+        spill_dir=spill_dir,
+        spill_rss_fraction=float(spill_rss_fraction),
+        progress_hook=progress,
     )
     solved = bool(found.solved and found.replay_ok and found.solution_g is not None)
     solution_g = int(found.solution_g) if solved else None

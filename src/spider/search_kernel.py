@@ -28,6 +28,7 @@ from spider.research_actions import (
     rss_mb,
     step_cost,
     tableau_actions,
+    working_set_mb,
 )
 
 IdentityFn = Callable[[SpiderState], bytes]
@@ -325,7 +326,14 @@ def run_search(
                 rss = rss_mb()
                 if rss is not None and (peak is None or rss > peak):
                     peak = rss
-        return rss is not None and rss >= limits.rss_abort_mb
+        # Peak never falls on Windows. A spilled frontier is already on disk,
+        # so the abort follows the live working set and the same search continues.
+        live = rss
+        if spill is not None and spill.active:
+            current = working_set_mb()
+            if current is not None:
+                live = current
+        return live is not None and live >= limits.rss_abort_mb
 
     def bound_h(state: SpiderState, g: int) -> int:
         if lower_bound_fn is None:

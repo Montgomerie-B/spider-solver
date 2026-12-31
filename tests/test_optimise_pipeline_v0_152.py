@@ -218,6 +218,67 @@ def test_a_worse_scratch_find_still_proves_under_the_135(tmp_path, monkeypatch):
     assert "The replayed 135 stays the route." in activity
 
 
+def test_a_memory_stop_keeps_searching_until_a_game(tmp_path, monkeypatch):
+    from spider.optimise_pipeline import run_pipeline
+
+    calls = {"find": 0, "widen": 0}
+
+    def find(*args, **kwargs):
+        calls["find"] += 1
+        if calls["find"] == 1:
+            return {
+                "stop_reason": "rss abort",
+                "unique": 1000,
+                "solved": False,
+                "solution_g": None,
+                "solution_actions": [],
+                "proof": False,
+                "found_ceiling": None,
+                "proof_ceiling": 134,
+                "ceiling_kind": "replayed_incumbent",
+            }
+        return {
+            "stop_reason": "solved",
+            "unique": 1200,
+            "solved": True,
+            "solution_g": 158,
+            "solution_actions": [("deal",)],
+            "proof": False,
+            "found_ceiling": 157,
+            "proof_ceiling": 134,
+            "ceiling_kind": "replayed_incumbent",
+        }
+
+    def widen(campaign):
+        calls["widen"] += 1
+        return "exhausted"
+
+    def prove(campaign, opening, settings):
+        campaign.campaign["opening_result"] = {"proof": False}
+        return 0
+
+    monkeypatch.setattr("spider.opening_finder.find_from_opening", find)
+    monkeypatch.setattr("spider.unattended_optimiser.run_route_widener", widen)
+    monkeypatch.setattr("spider.opening_search.run_opening_campaign", prove)
+    campaign = _campaign(tmp_path, "continue")
+    pipeline = {
+        "deal_id": "4925153",
+        "deal_path": str(ROOT / "deals" / "4925153.txt"),
+        "source": "scratch",
+        "phase": "find",
+        "cost_ceiling": 300,
+    }
+    _write_control(campaign.directory, pipeline)
+    code = run_pipeline(campaign, pipeline)
+    assert code == 0
+    assert calls["find"] == 2
+    assert calls["widen"] == 1
+    activity = "\n".join(campaign.campaign["activity"])
+    assert "The stored frontier continues." in activity
+    assert activity.index("The stored frontier continues.") < activity.index("Widening prefixes")
+    assert not (campaign.directory / "verified" / "4925153_assisted_158.moves").exists()
+
+
 def test_capped_widening_does_not_start_the_proof_search(tmp_path, monkeypatch):
     from spider.optimise_pipeline import run_pipeline
 

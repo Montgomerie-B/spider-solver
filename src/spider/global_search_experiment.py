@@ -306,12 +306,18 @@ def search_strategy_guided(
     mode: str = "cold",
     incumbent_cost: Optional[int] = None,
     cost_ceiling: Optional[int] = HARD_COST_CEILING,
+    spill_dir: Optional[str] = None,
+    spill_rss_fraction: float = 0.50,
+    progress_hook=None,
 ) -> GlobalSearchResult:
     """Best-first legal graph search with one extra strategy lane.
 
     ``mode="cold"`` rejects an incumbent cost. The default ceiling is the
     original hard path cap, with no admissible remainder. ``mode="optimise"``
     prunes only when ``g + admissible_remaining`` cannot beat ``incumbent_cost``.
+
+    ``spill_dir`` stores the frontier when memory fills so a later call
+    continues the same search. ``progress_hook(kr)`` is telemetry only.
     """
 
     if mode not in {"cold", "optimise"}:
@@ -366,6 +372,8 @@ def search_strategy_guided(
         if _better_partial(rec, out.best_partial):
             out.best_partial = rec
             best_node = node
+        if progress_hook is not None:
+            progress_hook(kr)
 
     def order(state: SpiderState, actions: List[Action]) -> List[Action]:
         return strategic_action_order(state, actions, seed=seed)
@@ -380,6 +388,8 @@ def search_strategy_guided(
             time_limit_s=float(time_limit_s),
             rss_abort_mb=float(rss_abort_mb),
             cost_ceiling=ceiling,
+            spill_dir=spill_dir,
+            spill_rss_fraction=float(spill_rss_fraction),
         ),
         identity_fn=pack_whole_game_identity,
         store_fn=pack_state,

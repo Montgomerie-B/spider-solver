@@ -398,10 +398,9 @@ class OptimisePanel:
         self._spawn()
         if source == "scratch":
             self.status.set(
-                f"Searching {deal_id} from move 1. "
-                "A worse game does not replace a verified solution. "
-                "The best route is then widened, and the proof search follows. "
-                "A cap is not a proof."
+                f"Searching {deal_id} from move 1 until a game is found. "
+                "A memory stop keeps that search going. "
+                "A verified solution is not used before that game."
             )
         else:
             self.status.set(
@@ -526,7 +525,16 @@ class OptimisePanel:
         best = state.get("best") or {}
         incumbent = state.get("incumbent_g", best.get("g", 140))
         ceiling = state.get("ceiling", 139)
-        self.best.set(f"Best {incumbent} · target {ceiling} · hash {str(best.get('path_hash16') or '')[:16]}")
+        phase = state.get("phase") or "idle"
+        if phase == "finding":
+            self.best.set(
+                f"Searching from move 1. No game from this search yet. "
+                f"Verified {incumbent} is not in the search."
+            )
+        else:
+            self.best.set(
+                f"Best {incumbent} · target {ceiling} · hash {str(best.get('path_hash16') or '')[:16]}"
+            )
         current = state.get("current_job") or {}
         if current:
             self.job.set(
@@ -541,9 +549,14 @@ class OptimisePanel:
         resources = state.get("resources") or {}
         if resources:
             self._show_resources(resources)
-        phase = state.get("phase") or "idle"
         alive = self._running()
-        self.status.set(f"{phase} · worker {'running' if alive else 'stopped'}")
+        if phase == "finding":
+            self.status.set(
+                "Searching from move 1 until a game is found. "
+                "A verified route is not in this search."
+            )
+        else:
+            self.status.set(f"{phase} · worker {'running' if alive else 'stopped'}")
         lines = state.get("activity") or []
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")

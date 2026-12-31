@@ -188,13 +188,23 @@ def rss_mb() -> Optional[float]:
     ``ru_maxrss`` for this process and its children. Search order is unchanged.
     """
 
-    measured = _windows_peak_rss_mb()
+    measured = _windows_memory_mb()
     if measured is not None:
-        return measured
+        return measured[0]
     return _posix_aggregate_rss_mb()
 
 
-def _windows_peak_rss_mb() -> Optional[float]:
+def working_set_mb() -> Optional[float]:
+    """Current Windows working set. Peak stays on ``rss_mb``."""
+
+    measured = _windows_memory_mb()
+    if measured is None:
+        return None
+    return measured[1]
+
+
+def _windows_memory_mb() -> Optional[tuple]:
+    """Peak and current working set, in megabytes, or None off Windows."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -227,7 +237,11 @@ def _windows_peak_rss_mb() -> Optional[float]:
         handle = kernel32.GetCurrentProcess()
         if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
             return None
-        return counters.PeakWorkingSetSize / (1024.0 * 1024.0)
+        scale = 1024.0 * 1024.0
+        return (
+            counters.PeakWorkingSetSize / scale,
+            counters.WorkingSetSize / scale,
+        )
     except Exception:
         return None
 

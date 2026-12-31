@@ -158,56 +158,125 @@ def _found_cost(campaign) -> Optional[int]:
     return int(found["solution_g"])
 
 
+def _finder_progress(campaign):
+    import time
+
+    last = {"at": 0.0}
+
+    def progress(result) -> None:
+        now = time.monotonic()
+        if now - last["at"] < 5.0:
+            return
+        last["at"] = now
+        campaign.log(
+            "Still searching from move 1. "
+            f"{int(result.unique)} states, {int(result.expanded)} expanded, "
+            f"deepest cost {result.max_g}. No game yet. "
+            "A verified route is not in this search.",
+            persist=False,
+        )
+
+    return progress
+
+
 def _run_finder(campaign, pipeline: dict) -> str:
+    import time
+
     from spider.deal import load_deal
     from spider.engine import SpiderState
     from spider.opening_finder import find_from_opening
-    from spider.unattended_optimiser import attempt_budget, read_control
+    from spider.search_spill import FrontierSpill
+    from spider.unattended_optimiser import DISK_IDENTITY_CAP, attempt_budget, read_control
 
     deal_id = str(pipeline["deal_id"])
     deal_path = Path(str(pipeline["deal_path"]))
+    opening = SpiderState.from_cards(load_deal(deal_path))
+    spill = campaign.directory / "opening" / "finder-frontier.sqlite"
     campaign.campaign["deal_id"] = deal_id
     campaign.campaign["phase"] = "finding"
     campaign.log(
-        f"Searching deal {deal_id} from move 1 for the first complete game. "
-        "That game is not a minimum. The admissible remainder is not a prune."
+        f"Searching deal {deal_id} from move 1 until a complete game is found. "
+        "That game is not a minimum. The admissible remainder is not a prune. "
+        "A memory, identity, or time stop stores the frontier and the same search continues. "
+        "A verified route is not used before that game."
     )
-    control = read_control(campaign.directory)
-    settings = campaign.campaign.get("settings") or control.get("settings") or {}
-    resources = campaign.campaign.get("resources") or {}
-    budget = attempt_budget(control, float(settings.get("attempt_time_limit_s") or 0))
-    replayed = replayed_incumbent_cost(deal_id)
-    found = find_from_opening(
-        SpiderState.from_cards(load_deal(deal_path)),
-        time_limit_s=float(budget["applied_time_limit_s"]),
-        max_unique=int(resources.get("effective_max_unique") or settings.get("max_unique") or 1),
-        rss_abort_mb=float(resources.get("effective_rss_mb") or settings.get("requested_rss_mb") or 512),
-        cost_ceiling=int(pipeline.get("cost_ceiling") or OPENING_CEILING),
-        replayed_cost=replayed,
-    )
-    campaign.campaign["finder_result"] = {
-        "stop_reason": found["stop_reason"],
-        "solved": found["solved"],
-        "solution_g": found["solution_g"],
-        "proof": False,
-        "found_ceiling": found["found_ceiling"],
-        "proof_ceiling": found["proof_ceiling"],
-        "ceiling_kind": found["ceiling_kind"],
-    }
-    if found["solved"]:
-        store_found_game(campaign, deal_id, found["solution_actions"], int(found["solution_g"]))
-    else:
-        if replayed is None:
-            campaign.log(
-                f"No game found from move 1 ({found['stop_reason']}). "
-                "There is no route to widen. The proof search follows. This is not a proof."
-            )
+    stalls = 0
+    last_unique = None
+    while True:
+        gate = _wait_until_run(campaign)
+        if gate != "run":
+            return gate
+        campaign.campaign["phase"] = "finding"
+        control = read_control(campaign.directory)
+        settings = campaign.campaign.get("settings") or control.get("settings") or {}
+        resources = campaign.campaign.get("resources") or {}
+        budget = attempt_budget(control, float(settings.get("attempt_time_limit_s") or 0))
+        unique_cap = int(resources.get("effective_max_unique") or settings.get("max_unique") or 1)
+        if bool(settings.get("unlimited")):
+            unique_cap = max(unique_cap, DISK_IDENTITY_CAP)
+        stored = FrontierSpill.peek(spill)
+        if (
+            last_unique is not None
+            and stored
+            and stored.get("resumable")
+            and int(stored.get("unique") or 0) >= unique_cap
+        ):
+            unique_cap = min(DISK_IDENTITY_CAP, max(unique_cap + 1, int(stored["unique"]) + 1))
+        replayed = replayed_incumbent_cost(deal_id)
+        found = find_from_opening(
+            opening,
+            time_limit_s=float(budget["applied_time_limit_s"]),
+            max_unique=unique_cap,
+            rss_abort_mb=float(resources.get("effective_rss_mb") or settings.get("requested_rss_mb") or 512),
+            cost_ceiling=int(pipeline.get("cost_ceiling") or OPENING_CEILING),
+            replayed_cost=replayed,
+            spill_dir=str(spill),
+            progress=_finder_progress(campaign),
+        )
+        campaign.campaign["finder_result"] = {
+            "stop_reason": found["stop_reason"],
+            "solved": found["solved"],
+            "solution_g": found["solution_g"],
+            "proof": False,
+            "found_ceiling": found["found_ceiling"],
+            "proof_ceiling": found["proof_ceiling"],
+            "ceiling_kind": found["ceiling_kind"],
+            "unique": found.get("unique"),
+        }
+        if found["solved"]:
+            store_found_game(campaign, deal_id, found["solution_actions"], int(found["solution_g"]))
+            return "improve"
+        reason = str(found.get("stop_reason") or "")
+        if reason == "complete":
+            if replayed is None:
+                campaign.log(
+                    "No game found from move 1 (complete). "
+                    "There is no route to widen. The proof search follows. This is not a proof."
+                )
+            else:
+                campaign.log(
+                    f"No game found from move 1 (complete). "
+                    f"The replayed {int(replayed)} stays the route. This is not a proof."
+                )
+            return "improve"
+        unique = found.get("unique")
+        if unique is not None and last_unique is not None and int(unique) <= int(last_unique):
+            stalls += 1
         else:
+            stalls = 0
+        last_unique = unique
+        campaign.log(
+            f"The from-move-1 search hit {reason} at {unique} states. "
+            "The stored frontier continues. This is not a finished search, "
+            "and a verified route is not used yet."
+        )
+        if stalls >= 2:
             campaign.log(
-                f"No game found from move 1 ({found['stop_reason']}). "
-                f"The replayed {int(replayed)} stays the route. This is not a proof."
+                "The from-move-1 search is waiting for memory before it continues. "
+                "The verified route is not used yet."
             )
-    return "improve"
+            time.sleep(5)
+            stalls = 0
 
 
 def _run_improve(campaign, pipeline: dict) -> str:
