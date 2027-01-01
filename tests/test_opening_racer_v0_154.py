@@ -1,0 +1,135 @@
+"""The opening race looks for any legal finish and does not prove it."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+SOLUTION_135 = ROOT / "solutions" / "4925153_assisted_135.moves"
+
+
+def _columns(*runs, foundations=None, stock=None):
+    from spider.engine import Column, SpiderState
+
+    cols = [Column([], list(run)) for run in runs]
+    while len(cols) < 10:
+        cols.append(Column([], []))
+    return SpiderState(cols, list(stock or []), list(foundations or []))
+
+
+def _ka(suit: str):
+    from spider.cards import Card
+
+    return [Card(suit, rank) for rank in range(13, 0, -1)]
+
+
+def _near_win():
+    foundations = [_ka(suit) for suit in ("s", "h", "d", "c", "s", "h", "d")]
+    left = _ka("c")
+    return _columns(left[:10], left[10:], foundations=foundations, stock=[])
+
+
+def _two_moves():
+    foundations = [_ka(suit) for suit in ("s", "h", "d", "c", "s", "h", "d")]
+    left = _ka("c")
+    return _columns(left[:9], left[9:11], left[11:], foundations=foundations, stock=[])
+
+
+def test_racer_finishes_a_near_win_and_does_not_prove_it():
+    from spider.opening_racer import race_from_opening
+
+    before = SOLUTION_135.read_bytes()
+    result = race_from_opening(
+        _near_win(),
+        time_limit_s=5.0,
+        max_nodes=40,
+        cost_ceiling=20,
+    )
+    assert result["stop_reason"] == "solved"
+    assert result["solved"] is True
+    assert result["replay_ok"] is True
+    assert result["solution_g"] == 1
+    assert result["proof"] is False
+    assert result["found_ceiling"] == 0
+    assert result["proof_ceiling"] == 0
+    assert result["ceiling_kind"] == "found_game"
+    assert result["replayed_cost"] is None
+    assert result["method"] == "race"
+    assert result["search_ceiling_kind"] == "hard_path_cap"
+    assert SOLUTION_135.read_bytes() == before
+
+
+def test_racer_finishes_a_two_move_ending():
+    from spider.opening_racer import race_from_opening
+
+    result = race_from_opening(
+        _two_moves(),
+        time_limit_s=5.0,
+        max_nodes=40,
+        cost_ceiling=20,
+    )
+    assert result["solved"] is True
+    assert result["solution_g"] == 2
+    assert result["proof"] is False
+    assert len(result["solution_actions"]) == 2
+
+
+def test_a_zero_ceiling_does_not_take_the_paid_win():
+    from spider.opening_racer import race_from_opening
+
+    missed = race_from_opening(
+        _near_win(),
+        time_limit_s=2.0,
+        max_nodes=30,
+        cost_ceiling=0,
+        replayed_cost=135,
+    )
+    assert missed["solved"] is False
+    assert missed["proof"] is False
+    assert missed["solution_actions"] == []
+    assert missed["found_ceiling"] is None
+    assert missed["proof_ceiling"] == 134
+    assert missed["ceiling_kind"] == "replayed_incumbent"
+
+
+def test_time_limit_zero_is_not_a_deadline_on_a_near_win():
+    from spider.opening_racer import race_from_opening
+
+    result = race_from_opening(
+        _near_win(),
+        time_limit_s=0.0,
+        max_nodes=20,
+        cost_ceiling=20,
+    )
+    assert result["solved"] is True
+    assert result["solution_g"] == 1
+
+
+def test_racer_source_does_not_read_a_stored_game_or_the_remainder():
+    import spider.opening_racer as racer
+    import spider.opening_search as opening_search
+    import spider.play_optimise_panel as panel
+
+    source = Path(racer.__file__).read_text(encoding="utf-8")
+    assert "admissible_remaining" not in source
+    assert "replayed_incumbent_cost" not in source
+    assert "4925153_assisted_135" not in source
+
+    def modules(path: Path) -> list[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        return [
+            node.module or ""
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+        ]
+
+    assert not any("opening_racer" in module for module in modules(Path(panel.__file__)))
+    assert not any("opening_racer" in module for module in modules(Path(opening_search.__file__)))
+    assert not any(
+        "reveal_aware" in module or "purposeful_macro" in module or "planner" in module
+        for module in modules(Path(racer.__file__))
+    )

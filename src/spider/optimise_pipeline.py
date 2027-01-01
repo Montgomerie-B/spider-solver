@@ -197,6 +197,68 @@ def _finder_progress(campaign):
     return progress
 
 
+def _race_progress(campaign):
+    import time
+
+    last = {"at": 0.0, "trimmed": False}
+
+    def progress(snapshot) -> None:
+        if snapshot.trimmed and not last["trimmed"]:
+            last["trimmed"] = True
+            campaign.log(
+                "The race dropped stored dead ends to stay within memory. "
+                "It is the same search, not a found game."
+            )
+        now = time.monotonic()
+        if now - last["at"] < 5.0:
+            return
+        last["at"] = now
+        campaign.log(
+            "Racing for a first game from move 1. "
+            f"Tried {int(snapshot.nodes)} positions, depth {int(snapshot.depth)}, "
+            f"cost {int(snapshot.g)}, face-down {int(snapshot.face_down)}, "
+            f"foundations {int(snapshot.foundations)}. "
+            "No game yet. No stored game is in this search.",
+            persist=False,
+        )
+
+    return progress
+
+
+def _race_control(campaign):
+    """Pause, stop, and the campaign clock, checked from inside the race."""
+
+    import time
+
+    from spider.unattended_optimiser import read_control
+
+    def poll():
+        while True:
+            control = read_control(campaign.directory)
+            command = str(control.get("command") or "stop")
+            if command == "stop":
+                return "stop"
+            if campaign.run_expired(control):
+                return "expired"
+            if command == "pause":
+                if campaign.campaign.get("phase") != "paused":
+                    campaign.campaign["phase"] = "paused"
+                    campaign.log(
+                        "Paused during the race for a first game. "
+                        "No stored game is in this search."
+                    )
+                else:
+                    campaign.write_state()
+                time.sleep(0.4)
+                continue
+            if campaign.campaign.get("phase") == "paused":
+                campaign.campaign["phase"] = "finding"
+                campaign.log("The race for a first game has resumed.")
+            return None
+
+    return poll
+
+
 def _run_finder(campaign, pipeline: dict) -> str:
     import time
 
@@ -212,6 +274,110 @@ def _run_finder(campaign, pipeline: dict) -> str:
     spill = campaign.directory / "opening" / "finder-frontier.sqlite"
     campaign.campaign["deal_id"] = deal_id
     campaign.campaign["phase"] = "finding"
+    campaign.log(
+        f"Racing deal {deal_id} from move 1 for a first game, however long. "
+        "That game is not a minimum. The admissible remainder is not a prune. "
+        "No stored game is in this search."
+    )
+    stored_frontier = FrontierSpill.peek(spill)
+    if stored_frontier and stored_frontier.get("resumable"):
+        campaign.log(
+            "A stored best-first frontier is left unused. "
+            "This search races for a first game. It is not a found game."
+        )
+
+    def record_found(found: dict) -> Optional[str]:
+        campaign.campaign["finder_result"] = {
+            "stop_reason": found["stop_reason"],
+            "solved": found["solved"],
+            "solution_g": found["solution_g"],
+            "proof": False,
+            "found_ceiling": found["found_ceiling"],
+            "proof_ceiling": found["proof_ceiling"],
+            "ceiling_kind": found["ceiling_kind"],
+            "unique": found.get("unique"),
+            "method": found.get("method") or "best-first",
+        }
+        if found["solved"]:
+            store_found_game(
+                campaign,
+                deal_id,
+                found["solution_actions"],
+                int(found["solution_g"]),
+                isolated=_scratch(pipeline),
+            )
+            return "improve"
+        return None
+
+    while True:
+        gate = _wait_until_run(campaign)
+        if gate != "run":
+            return gate
+        campaign.campaign["phase"] = "finding"
+        control = read_control(campaign.directory)
+        settings = campaign.campaign.get("settings") or control.get("settings") or {}
+        resources = campaign.campaign.get("resources") or {}
+        budget = attempt_budget(control, float(settings.get("attempt_time_limit_s") or 0))
+        unique_cap = int(resources.get("effective_max_unique") or settings.get("max_unique") or 1)
+        if bool(settings.get("unlimited")):
+            unique_cap = max(unique_cap, DISK_IDENTITY_CAP)
+        replayed = None if _scratch(pipeline) else replayed_incumbent_cost(deal_id)
+        from spider.opening_racer import race_from_opening
+
+        raced = race_from_opening(
+            opening,
+            time_limit_s=float(budget["applied_time_limit_s"]),
+            max_nodes=max(1, unique_cap),
+            rss_abort_mb=float(resources.get("effective_rss_mb") or settings.get("requested_rss_mb") or 512),
+            cost_ceiling=int(pipeline.get("cost_ceiling") or OPENING_CEILING),
+            replayed_cost=replayed,
+            should_stop=_race_control(campaign),
+            progress=_race_progress(campaign),
+        )
+        recorded = record_found(raced)
+        if recorded:
+            return recorded
+        reason = str(raced.get("stop_reason") or "")
+        if reason == "stop":
+            campaign.campaign["phase"] = "stopped"
+            campaign.log("Stop requested. No further job will start.")
+            return "stop"
+        if reason == "expired":
+            campaign.campaign["phase"] = "finished"
+            campaign.log("Campaign duration elapsed. No further job started.")
+            return "expired"
+        if reason == "complete":
+            if _scratch(pipeline):
+                campaign.log(
+                    "No game found from move 1 (complete). "
+                    "A stored solution is not used."
+                )
+                _store_phase(campaign, pipeline, "finished")
+                return "finished"
+            if replayed is None:
+                campaign.log(
+                    "No game found from move 1 (complete). "
+                    "There is no route to widen. The proof search follows. This is not a proof."
+                )
+            else:
+                campaign.log(
+                    f"No game found from move 1 (complete). "
+                    f"The replayed {int(replayed)} stays the route. This is not a proof."
+                )
+            return "improve"
+        if reason != "fallback":
+            campaign.log(
+                "The race is still looking for a first game. "
+                "No stored game is in this search."
+            )
+            continue
+        campaign.log(
+            "The race used its position budget without a game. "
+            "The best-first search takes the next attempt. "
+            "Open states stay on disk. This is not a found game."
+        )
+        break
+
     campaign.log(
         f"Searching deal {deal_id} from move 1 until a complete game is found. "
         "That game is not a minimum. The admissible remainder is not a prune. "
