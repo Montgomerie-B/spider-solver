@@ -109,6 +109,30 @@ def test_time_limit_zero_is_not_a_deadline_on_a_near_win():
     assert result["solution_g"] == 1
 
 
+def test_a_short_setup_comes_before_a_shuffle_or_a_deal():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _progress_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    columns = [
+        Column([card(2, "h")], [card(5, "c"), card(4, "s")]),
+        Column([], [card(6, "c")]),
+        Column([], [card(5, "h")]),
+        Column([], [card(10, "s"), card(9, "s")]),
+        Column([], [card(10, "s")]),
+    ]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "d")]))
+    state = SpiderState(columns, [card(2, "c")] * 10)
+    options = _progress_options(state, 1)
+    assert (0, 2, 1) in options
+    assert ("deal",) not in options
+    assert (3, 4, 1) not in options
+
+
 def test_racer_source_does_not_read_a_stored_game_or_the_remainder():
     import spider.opening_racer as racer
     import spider.opening_search as opening_search

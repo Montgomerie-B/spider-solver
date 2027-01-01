@@ -1,19 +1,25 @@
 """Race from the dealt cards for any legal finish.
 
-The search follows one ordered line and backtracks. It keeps every legal
-move, skips only the immediate undo of a move that changed nothing, and
-does not prune with the admissible remainder. It does not read a stored
-game and does not resume a best-first frontier. A win is not a minimum.
-A position budget ends the race so a caller can try another search. A
-non-positive time limit is not a deadline.
+The race keeps a small band of positions and extends the ones with fewer
+cards still buried. A move that turns a card or finishes a suit comes
+first. Otherwise it plays the first move of a sequence of up to five
+that does that, or one deal when that row makes such a move possible.
+A same-suit shuffle that sets nothing up is not played while one of
+those lines exists. A second deal waits until a tableau move has been
+played. The race does not prune with the admissible remainder, does not
+read a stored game, and does not resume a best-first frontier. If no
+such line is visible, the race stops so the caller can try another
+search. That stop is not a claim that no game exists. A win is not a
+minimum. A position budget ends the race the same way. A non-positive
+time limit is not a deadline.
 """
 
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass
-from random import Random
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Deque, List, Optional, Sequence, Tuple
 
 from spider.engine import SpiderState
 from spider.metrics import replay_actions
@@ -33,6 +39,8 @@ from spider.research_actions import (
 Action = tuple
 ProgressFn = Callable[["RaceProgress"], None]
 StopFn = Callable[[], Optional[str]]
+BEAM_WIDTH = 80
+PROBE_DEPTHS = (1, 3, 5)
 
 
 @dataclass
@@ -44,18 +52,6 @@ class RaceProgress:
     foundations: int = 0
     restarts: int = 0
     trimmed: bool = False
-
-
-@dataclass
-class _Frame:
-    __slots__ = ("key", "g", "actions", "index", "snap", "action")
-
-    key: bytes
-    g: int
-    actions: Optional[list]
-    index: int
-    snap: Optional[tuple]
-    action: Optional[Action]
 
 
 def _would_complete(state: SpiderState, src: int, dst: int, k: int) -> bool:
@@ -87,68 +83,120 @@ def _pure_undo(state: SpiderState, action: Action) -> bool:
     )
 
 
-def _race_rank(state: SpiderState, action: Action) -> tuple:
-    """Lower is tried first. The tuple is an order, not a bound."""
+def _turns(state: SpiderState, action: Action) -> bool:
+    if is_deal(action) or len(action) != 3:
+        return False
+    src, _dst, k = action
+    column = state.columns[src]
+    return len(column.face_up) == k and bool(column.face_down)
 
-    if is_deal(action):
-        # A second deal in a row waits until a tableau move has been tried.
-        if state.last_move == ("deal",):
-            return (7, 1, 1, 1, 0, 0, 0)
-        return (6, 1, 1, 1, 0, 0, 0)
+
+def _direct(state: SpiderState, action: Action) -> bool:
+    if is_deal(action) or len(action) != 3:
+        return False
     src, dst, k = action
-    src_col = state.columns[src]
-    dst_col = state.columns[dst]
-    run = src_col.face_up[-k:]
-    head = run[0]
-    top = dst_col.top()
-    uncovers = len(src_col.face_up) == k and bool(src_col.face_down)
-    peels = bool(src_col.face_down) and k < len(src_col.face_up)
-    empties_source = len(src_col.face_up) == k and not src_col.face_down
-    join_break = False
-    if k < len(src_col.face_up):
-        under = src_col.face_up[-k - 1]
-        join_break = under.suit == head.suit and under.rank == head.rank + 1
-    same = (
-        top is not None
-        and top.suit == head.suit
-        and top.rank == head.rank + 1
-    )
-    if _would_complete(state, src, dst, k):
-        klass = 0
-    elif uncovers:
-        klass = 1
-    elif peels and not join_break:
-        klass = 2
-    elif same and not join_break:
-        klass = 3
-    elif peels or (empties_source and top is not None and not join_break):
-        klass = 4
-    elif top is None and head.rank == 13 and not join_break:
-        klass = 4
-    elif not join_break and top is not None and not same:
-        klass = 5
-    else:
-        klass = 5
-    return (
-        klass,
-        0 if uncovers else 1,
-        0 if peels else 1,
-        0 if same else 1,
-        0 if not join_break else 1,
-        -int(k),
-        int(src),
-        int(dst),
-    )
+    return _turns(state, action) or _would_complete(state, src, dst, k)
 
 
-def _ordered_actions(state: SpiderState, rng: Random) -> List[Action]:
-    ranked = []
-    for action in all_legal_actions(state):
-        if _pure_undo(state, action):
+def _has_direct(state: SpiderState) -> bool:
+    return any(_direct(state, action) for action in all_legal_actions(state))
+
+
+def _bonds(state: SpiderState) -> int:
+    total = 0
+    for column in state.columns:
+        face_up = column.face_up
+        for index in range(len(face_up) - 1):
+            left = face_up[index]
+            right = face_up[index + 1]
+            if left.suit == right.suit and left.rank == right.rank + 1:
+                total += 1
+    return total
+
+
+def _sequence_heads(state: SpiderState, depth: int) -> List[Action]:
+    """First moves of tableau sequences that turn a card or finish a suit.
+
+    ``depth`` counts the moves in the sequence, including the turn. A
+    depth of 1 is the turn itself and is handled by the caller.
+    """
+
+    if depth <= 1:
+        return []
+    heads: List[Action] = []
+    seen = set()
+    queue: Deque[Tuple[SpiderState, int, Optional[Action]]] = deque()
+    queue.append((state.clone(), 0, None))
+    steps = 0
+    # A turn five moves out sits behind a few hundred quiet positions.
+    while queue and steps < 400 and len(heads) < 6:
+        current, distance, head = queue.popleft()
+        if distance >= depth:
             continue
-        ranked.append((_race_rank(state, action), rng.randrange(1_000_003), action))
-    ranked.sort()
-    return [action for _rank, _noise, action in ranked]
+        steps += 1
+        for action in all_legal_actions(current):
+            if is_deal(action) or _pure_undo(current, action):
+                continue
+            if _direct(current, action):
+                if head is not None and head not in heads:
+                    heads.append(head)
+                continue
+            if distance + 1 >= depth:
+                continue
+            snap = capture_state(current, action)
+            apply_action(current, action)
+            key = tuple(
+                tuple((card.suit, card.rank) for card in column.face_up)
+                for column in current.columns
+            )
+            if key not in seen and len(seen) < 700:
+                seen.add(key)
+                queue.append((current.clone(), distance + 1, head or action))
+            restore_state(current, snap)
+            if len(heads) >= 6:
+                break
+    return heads
+
+
+def _progress_options(state: SpiderState, depth: int) -> List[Action]:
+    """Moves worth playing before a shuffle.
+
+    Direct turns and suit completions come first. A move that makes one
+    of those legal on the next ply is next. A longer sequence is used
+    only when ``depth`` allows it. A deal is played when the row it
+    places makes one of those sequences legal, and not while the tableau
+    can still do that work itself.
+    """
+
+    legal = [action for action in all_legal_actions(state) if not _pure_undo(state, action)]
+    direct = [action for action in legal if _direct(state, action)]
+    if direct:
+        return direct
+    enabled: List[Action] = []
+    for action in legal:
+        if is_deal(action):
+            continue
+        snap = capture_state(state, action)
+        apply_action(state, action)
+        useful = _has_direct(state)
+        restore_state(state, snap)
+        if useful:
+            enabled.append(action)
+    if enabled:
+        return enabled
+    if depth >= 3:
+        heads = _sequence_heads(state, depth)
+        if heads:
+            return heads
+    if state.last_move == ("deal",) or not any(is_deal(action) for action in legal):
+        return []
+    snap = capture_state(state, ("deal",))
+    apply_action(state, ("deal",))
+    unlocks = _has_direct(state) or (depth >= 3 and bool(_sequence_heads(state, depth)))
+    restore_state(state, snap)
+    if unlocks:
+        return [("deal",)]
+    return []
 
 
 def _result(
@@ -214,26 +262,40 @@ def race_from_opening(
     should_stop: Optional[StopFn] = None,
     progress: Optional[ProgressFn] = None,
 ) -> dict:
-    """Follow ordered lines from the opening until one finishes or the budget ends.
+    """Follow turns and short setups until one line finishes or the budget ends.
 
     ``time_limit_s <= 0`` does not install a deadline. ``max_nodes`` counts
-    positions whose moves are generated. Exhausting every line under the
-    hard path cap reports ``complete``. Hitting ``max_nodes`` reports
-    ``fallback`` and is not a claim that no game exists.
+    positions whose moves are generated. Hitting ``max_nodes`` reports
+    ``fallback`` and is not a claim that no game exists. ``seed`` keeps the
+    caller contract. The band order does not use it.
     """
 
+    del seed
     ceiling = None if cost_ceiling is None else int(cost_ceiling)
     limit = max(1, int(max_nodes))
     deadline = None
     if float(time_limit_s) > 0:
         deadline = time.perf_counter() + float(time_limit_s)
-    dead: dict[bytes, int] = {}
-    dead_cap = 300_000
+    seen: dict[bytes, int] = {}
     nodes = 0
-    restarts = 0
-    per_cap = min(8_000, limit)
-    root_order = _ordered_actions(opening, Random(int(seed)))
     trimmed = False
+    width = BEAM_WIDTH
+    probe_index = 0
+    root = opening.clone()
+    band: List[Tuple] = [(
+        face_down_count(root),
+        -len(root.foundations),
+        -_bonds(root),
+        -len(root.stock),
+        0,
+        0,
+        root,
+        tuple(),
+    )]
+    seen[pack_whole_game_identity(root)] = 0
+    sequence = 1
+    best_fd = face_down_count(root)
+    quiet_rounds = 0
 
     def halted() -> Optional[str]:
         if should_stop is not None:
@@ -254,28 +316,10 @@ def race_from_opening(
                 g=g,
                 face_down=face_down_count(state),
                 foundations=len(state.foundations),
-                restarts=restarts,
+                restarts=PROBE_DEPTHS[probe_index],
                 trimmed=trimmed,
             )
         )
-
-    def remember_failure(key: bytes, g: int) -> None:
-        nonlocal trimmed
-        previous = dead.get(key)
-        if previous is not None and previous <= g:
-            return
-        if len(dead) >= dead_cap and key not in dead:
-            dead.clear()
-            trimmed = True
-        dead[key] = int(g)
-
-    def failed(key: bytes, g: int) -> bool:
-        previous = dead.get(key)
-        if previous is None:
-            return False
-        if ceiling is None:
-            return True
-        return int(g) >= int(previous)
 
     def consider_memory() -> None:
         nonlocal trimmed
@@ -288,8 +332,8 @@ def race_from_opening(
             rss = rss_mb()
         if rss is None or float(rss) < float(rss_abort_mb):
             return
-        if dead:
-            dead.clear()
+        if seen:
+            seen.clear()
             trimmed = True
         import gc
 
@@ -308,126 +352,8 @@ def race_from_opening(
             replayed_cost=replayed_cost,
             cost_ceiling=ceiling,
         )
-    if not root_order:
-        return _result(
-            stop_reason="complete",
-            nodes=0,
-            solved=False,
-            solution_g=None,
-            actions=[],
-            replayed_cost=replayed_cost,
-            cost_ceiling=ceiling,
-        )
 
-    def dive(forced: Action, rng: Random, budget: int) -> str:
-        nonlocal nodes
-        state = opening.clone()
-        cost = step_cost(state, forced)
-        if ceiling is not None and cost > ceiling:
-            return "exhausted"
-        apply_action(state, forced)
-        g = int(cost)
-        if state.is_solved():
-            if _accept_path(opening, [forced], g):
-                dive.path = [forced]
-                dive.g = g
-                return "solved"
-            return "exhausted"
-        key = pack_whole_game_identity(state)
-        if failed(key, g):
-            return "exhausted"
-        stack = [
-            _Frame(
-                key=key,
-                g=g,
-                actions=None,
-                index=0,
-                snap=None,
-                action=forced,
-            )
-        ]
-        on_path = {key}
-        spins = 0
-
-        while stack:
-            spins += 1
-            if (spins & 63) == 0:
-                reason = halted()
-                if reason:
-                    dive.halt = reason
-                    return "halt"
-            if nodes >= budget:
-                return "budget"
-            frame = stack[-1]
-            if frame.actions is None:
-                nodes += 1
-                note(state, frame.g, len(stack))
-                consider_memory()
-                if nodes >= budget:
-                    return "budget"
-                frame.actions = []
-                for action in _ordered_actions(state, rng):
-                    step = step_cost(state, action)
-                    if ceiling is None or frame.g + step <= ceiling:
-                        frame.actions.append(action)
-                frame.index = 0
-            if frame.index >= len(frame.actions):
-                remember_failure(frame.key, frame.g)
-                stack.pop()
-                on_path.discard(frame.key)
-                if frame.snap is not None:
-                    restore_state(state, frame.snap)
-                continue
-            action = frame.actions[frame.index]
-            frame.index += 1
-            step = step_cost(state, action)
-            snap = capture_state(state, action)
-            apply_action(state, action)
-            child_g = frame.g + step
-            if state.is_solved():
-                path = [item.action for item in stack] + [action]
-                if _accept_path(opening, path, child_g):
-                    dive.path = path
-                    dive.g = child_g
-                    return "solved"
-                restore_state(state, snap)
-                continue
-            child_key = pack_whole_game_identity(state)
-            if child_key in on_path or failed(child_key, child_g):
-                restore_state(state, snap)
-                continue
-            stack.append(
-                _Frame(
-                    key=child_key,
-                    g=child_g,
-                    actions=None,
-                    index=0,
-                    snap=snap,
-                    action=action,
-                )
-            )
-            on_path.add(child_key)
-        return "exhausted"
-
-    dive.path = []
-    dive.g = 0
-    dive.halt = None
-    width = len(root_order)
-    exhausted_root = [False] * width
-
-    def next_slot() -> Optional[int]:
-        # Stay on the first ordered opening move. Every fifth restart
-        # tries one other opening move, so a dead first line is not the
-        # only line.
-        if not exhausted_root[0] and restarts % 5 != 4:
-            return 0
-        for offset in range(width):
-            slot = (restarts + offset) % width
-            if not exhausted_root[slot]:
-                return slot
-        return None
-
-    while nodes < limit:
+    while band and nodes < limit:
         reason = halted()
         if reason:
             return _result(
@@ -439,47 +365,93 @@ def race_from_opening(
                 replayed_cost=replayed_cost,
                 cost_ceiling=ceiling,
             )
-        slot = next_slot()
-        if slot is None:
-            return _result(
-                stop_reason="complete",
-                nodes=nodes,
-                solved=False,
-                solution_g=None,
-                actions=[],
-                replayed_cost=replayed_cost,
-                cost_ceiling=ceiling,
-            )
-        restarts += 1
-        before = nodes
-        dive_limit = min(limit, before + max(1, per_cap))
-        outcome = dive(root_order[slot], Random(int(seed) + restarts), dive_limit)
-        if outcome == "solved":
-            return _result(
-                stop_reason="solved",
-                nodes=nodes,
-                solved=True,
-                solution_g=int(dive.g),
-                actions=list(dive.path),
-                replayed_cost=replayed_cost,
-                cost_ceiling=ceiling,
-            )
-        if outcome == "halt":
-            return _result(
-                stop_reason=str(dive.halt or "stop"),
-                nodes=nodes,
-                solved=False,
-                solution_g=None,
-                actions=[],
-                replayed_cost=replayed_cost,
-                cost_ceiling=ceiling,
-            )
-        if outcome == "exhausted":
-            exhausted_root[slot] = True
-        if restarts % width == 0:
-            per_cap = min(limit, max(per_cap * 2, per_cap + 1))
+        depth = PROBE_DEPTHS[probe_index]
+        nxt: List[Tuple] = []
+        round_best = best_fd
+        for _fd, _nf, _nb, _ns, g, _seq, state, actions in band:
+            if nodes >= limit:
+                break
+            nodes += 1
+            note(state, g, len(actions))
+            consider_memory()
+            if state.is_solved():
+                if _accept_path(opening, actions, g):
+                    return _result(
+                        stop_reason="solved",
+                        nodes=nodes,
+                        solved=True,
+                        solution_g=int(g),
+                        actions=list(actions),
+                        replayed_cost=replayed_cost,
+                        cost_ceiling=ceiling,
+                    )
+                continue
+            for action in _progress_options(state, depth):
+                step = step_cost(state, action)
+                child_g = int(g) + int(step)
+                if ceiling is not None and child_g > ceiling:
+                    continue
+                child = state.clone()
+                apply_action(child, action)
+                path = actions + (action,)
+                if child.is_solved():
+                    if _accept_path(opening, path, child_g):
+                        return _result(
+                            stop_reason="solved",
+                            nodes=nodes,
+                            solved=True,
+                            solution_g=child_g,
+                            actions=list(path),
+                            replayed_cost=replayed_cost,
+                            cost_ceiling=ceiling,
+                        )
+                    continue
+                key = pack_whole_game_identity(child)
+                previous = seen.get(key)
+                if previous is not None and previous <= child_g:
+                    continue
+                seen[key] = child_g
+                child_fd = face_down_count(child)
+                if child_fd < round_best:
+                    round_best = child_fd
+                nxt.append((
+                    child_fd,
+                    -len(child.foundations),
+                    -_bonds(child),
+                    -len(child.stock),
+                    child_g,
+                    sequence,
+                    child,
+                    path,
+                ))
+                sequence += 1
         if nodes >= limit:
             break
+        if not nxt:
+            if probe_index + 1 < len(PROBE_DEPTHS):
+                probe_index += 1
+                continue
+            return _result(
+                stop_reason="fallback",
+                nodes=nodes,
+                solved=False,
+                solution_g=None,
+                actions=[],
+                replayed_cost=replayed_cost,
+                cost_ceiling=ceiling,
+            )
+        nxt.sort(key=lambda item: item[:6])
+        band = nxt[:width]
+        if round_best < best_fd:
+            best_fd = round_best
+            quiet_rounds = 0
+        else:
+            quiet_rounds += 1
+            if quiet_rounds >= 6:
+                width = min(160, width * 2)
+                quiet_rounds = 0
+        top = band[0]
+        note(top[6], top[4], len(top[7]))
 
     return _result(
         stop_reason="fallback",
