@@ -317,7 +317,8 @@ def search_strategy_guided(
     prunes only when ``g + admissible_remaining`` cannot beat ``incumbent_cost``.
 
     ``spill_dir`` stores the frontier when memory fills so a later call
-    continues the same search. ``progress_hook(kr)`` is telemetry only.
+    continues the same search. Open heap entries stay on disk after that.
+    ``progress_hook(kr)`` is telemetry only.
     """
 
     if mode not in {"cold", "optimise"}:

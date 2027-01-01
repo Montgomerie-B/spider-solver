@@ -1,14 +1,16 @@
 """Disk copy of a best-first frontier.
 
-The search rules stay in the kernel. This store only keeps identities, nodes,
-and a consistent heap snapshot so a prefix can continue after RAM fills.
-A snapshot is resumable only when the heaps and the nodes were committed
-together. An unfinished transaction rolls back to that snapshot.
+The search rules stay in the kernel. This store keeps identities, nodes, and
+the open heaps so a search can continue after RAM fills. After the frontier
+spills, each lane holds only a page of heap entries in RAM. A snapshot is
+resumable only when the heaps and the nodes were committed together. An
+unfinished transaction rolls back to that snapshot.
 """
 
 from __future__ import annotations
 
 import array
+import heapq
 import json
 import sqlite3
 from collections import OrderedDict
@@ -18,6 +20,8 @@ from typing import Optional
 
 _MISSING = object()
 _HOT_LIMIT = 20_000
+_HEAP_PAGE = 8192
+_INSERT_BATCH = 2000
 
 
 def _encode_action(action) -> Optional[str]:
@@ -84,6 +88,94 @@ def _load_heap(blob: bytes) -> list:
     return restored
 
 
+def _encode_order_int(value: int) -> bytes:
+    if value < -(1 << 63) or value >= (1 << 63):
+        raise OverflowError(value)
+    raw = int(value).to_bytes(8, "big", signed=True)
+    return bytes((raw[0] ^ 0x80,)) + raw[1:]
+
+
+def _decode_order_int(raw: bytes) -> int:
+    flipped = bytes((raw[0] ^ 0x80,)) + raw[1:]
+    return int.from_bytes(flipped, "big", signed=True)
+
+
+def encode_item(item) -> tuple:
+    """Order-preserving bytes. Smaller items sort first, as in the heap."""
+
+    if isinstance(item, int):
+        if item < 0 or item >= (1 << 128):
+            raise OverflowError(item)
+        return "I", int(item).to_bytes(16, "big", signed=False)
+    if isinstance(item, tuple):
+        return "T", b"".join(_encode_order_int(int(part)) for part in item)
+    raise TypeError(f"heap entry {type(item)!r} is not a key")
+
+
+def decode_item(kind: str, raw: bytes):
+    if kind == "I":
+        return int.from_bytes(raw, "big", signed=False)
+    if kind == "T":
+        if len(raw) % 8 != 0:
+            raise ValueError("short heap key")
+        return tuple(_decode_order_int(raw[i:i + 8]) for i in range(0, len(raw), 8))
+    raise ValueError(f"unknown heap entry {kind!r}")
+
+
+def _take_int_items(buf: bytes, final: bool) -> tuple:
+    count = len(buf) // 16
+    items = [
+        int.from_bytes(buf[i * 16:(i + 1) * 16], "little", signed=False)
+        for i in range(count)
+    ]
+    rest = buf[count * 16:]
+    if final and rest:
+        raise RuntimeError("stored heap ended inside an integer")
+    return items, rest
+
+
+def _take_json_tuples(buf: bytes, final: bool) -> tuple:
+    """Pull complete integer tuples out of a ``json.dumps`` heap blob."""
+
+    text = buf.decode("ascii")
+    decoder = json.JSONDecoder()
+    items = []
+    index = 0
+    size = len(text)
+    while index < size:
+        while index < size and text[index] in " \t\r\n,":
+            index += 1
+        if index >= size:
+            break
+        if text[index] == "[":
+            nxt = index + 1
+            while nxt < size and text[nxt] in " \t\r\n":
+                nxt += 1
+            if nxt >= size:
+                break
+            if text[nxt] == "[":
+                index += 1
+                continue
+            if text[nxt] == "]":
+                index = nxt + 1
+                continue
+        if text[index] == "]":
+            index += 1
+            continue
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            break
+        if not isinstance(value, list) or any(isinstance(part, (list, dict, str)) for part in value):
+            raise RuntimeError("stored heap entry is not an integer tuple")
+        items.append(tuple(int(part) for part in value))
+        index = end
+    rest = text[index:].encode("ascii")
+    if final and rest.strip(b" \t\r\n[]"):
+        raise RuntimeError("stored heap ended inside an entry")
+    return items, rest
+
+
 class FrontierSpill:
     def __init__(self, path):
         self.path = Path(path)
@@ -92,6 +184,9 @@ class FrontierSpill:
         self.con.isolation_level = "DEFERRED"
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=NORMAL")
+        # Keep the page cache small so a spilled frontier is not also resident.
+        self.con.execute("PRAGMA cache_size=-16384")
+        self.con.execute("PRAGMA mmap_size=0")
         self._schema()
         self.hot_nodes: OrderedDict = OrderedDict()
         self.hot_best: OrderedDict = OrderedDict()
@@ -124,6 +219,13 @@ class FrontierSpill:
         )
         self.con.execute("CREATE TABLE IF NOT EXISTS pruned (ident BLOB PRIMARY KEY)")
         self.con.execute("CREATE TABLE IF NOT EXISTS blobs (k TEXT PRIMARY KEY, v BLOB)")
+        self.con.execute(
+            "CREATE TABLE IF NOT EXISTS heap_entry ("
+            "lane TEXT NOT NULL, ord BLOB NOT NULL, kind TEXT NOT NULL)"
+        )
+        self.con.execute(
+            "CREATE INDEX IF NOT EXISTS heap_entry_order ON heap_entry(lane, ord)"
+        )
         self.con.commit()
 
     def _meta(self, key: str) -> Optional[str]:
@@ -149,7 +251,14 @@ class FrontierSpill:
             if row is None or str(row[0]) != "1":
                 return {"resumable": False}
             unique = con.execute("SELECT COUNT(*) FROM best").fetchone()
-            return {"resumable": True, "unique": int(unique[0])}
+            store = con.execute(
+                "SELECT v FROM meta WHERE k='heap_store'"
+            ).fetchone()
+            return {
+                "resumable": True,
+                "unique": int(unique[0]),
+                "paged": store is not None and str(store[0]) == "paged",
+            }
         except sqlite3.Error:
             return {"resumable": False}
         finally:
@@ -168,6 +277,7 @@ class FrontierSpill:
         self.con.execute("DELETE FROM expanded")
         self.con.execute("DELETE FROM nodes")
         self.con.execute("DELETE FROM pruned")
+        self.con.execute("DELETE FROM heap_entry")
         self.con.executemany("INSERT INTO best(ident, g) VALUES (?, ?)", best_g.items())
         self.con.executemany(
             "INSERT INTO expanded(ident, g) VALUES (?, ?)",
@@ -199,6 +309,111 @@ class FrontierSpill:
         self.hot_expand.clear()
         self.hot_pruned.clear()
         return self.best_view(), self.node_view(), self.expand_view(), self.pruned_view()
+
+    def page_heaps(self, heaps: dict, page: int) -> None:
+        """Move in-memory lane heaps into the spill file, one lane at a time."""
+
+        import gc
+
+        from spider.research_actions import release_unused_working_set
+
+        page = max(1, int(page))
+        for name, heap in list(heaps.items()):
+            if isinstance(heap, PagedHeap):
+                heap.page = page
+                continue
+            held = heap
+            paged = PagedHeap(self, name, page, disk=0)
+            heaps[name] = paged
+            paged.disk = self._ingest(name, held)
+            if paged.disk:
+                paged._refresh_disk_min()
+            self._set_meta(f"heap_n:{name}", int(paged.disk))
+            del held
+            gc.collect()
+            release_unused_working_set()
+        self._set_meta("heap_store", "paged")
+
+    def _insert_rows(self, rows) -> None:
+        self.con.executemany(
+            "INSERT INTO heap_entry(lane, ord, kind) VALUES (?, ?, ?)",
+            rows,
+        )
+
+    def _ingest(self, lane: str, items) -> int:
+        batch = []
+        total = 0
+        for item in items:
+            kind, raw = encode_item(item)
+            batch.append((lane, raw, kind))
+            if len(batch) >= _INSERT_BATCH:
+                self._insert_rows(batch)
+                total += len(batch)
+                batch.clear()
+                self.con.commit()
+        if batch:
+            self._insert_rows(batch)
+            total += len(batch)
+            self.con.commit()
+        self._set_meta(f"heap_n:{lane}", total)
+        return total
+
+    def _migrate_blobs(self, names) -> None:
+        """Stream an older whole-heap blob into pages. The blob is not loaded whole."""
+
+        for name in names:
+            row = self.con.execute(
+                "SELECT rowid FROM blobs WHERE k=?",
+                (f"heap:{name}",),
+            ).fetchone()
+            if row is None:
+                continue
+            self.con.execute("DELETE FROM heap_entry WHERE lane=?", (name,))
+            self.con.commit()
+            total = self._stream_blob(name, int(row[0]))
+            self.con.execute("DELETE FROM blobs WHERE k=?", (f"heap:{name}",))
+            self._set_meta(f"heap_n:{name}", total)
+            self.con.commit()
+
+    def _stream_blob(self, lane: str, rowid: int) -> int:
+        position = 0
+        buf = b""
+        kind = b""
+        total = 0
+        while True:
+            blob = self.con.blobopen("blobs", "v", rowid, readonly=True)
+            try:
+                blob.seek(position)
+                part = blob.read(1024 * 1024)
+            finally:
+                blob.close()
+            if not part:
+                if buf:
+                    items, buf = self._parse_blob_chunk(kind, buf, final=True)
+                    if items:
+                        total += self._ingest(lane, items)
+                break
+            if not kind:
+                kind = part[:1]
+                part = part[1:]
+                position += 1
+                if kind not in (b"I", b"J"):
+                    raise RuntimeError("stored heap has an unknown encoding")
+            position += len(part)
+            buf += part
+            items, buf = self._parse_blob_chunk(kind, buf, final=False)
+            if items:
+                total += self._ingest(lane, items)
+                buf = buf if isinstance(buf, bytes) else bytes(buf)
+        if buf.strip(b" \t\r\n[]"):
+            raise RuntimeError("stored heap ended inside an entry")
+        return total
+
+    @staticmethod
+    def _parse_blob_chunk(kind: bytes, buf: bytes, final: bool) -> tuple:
+        if kind == b"I":
+            return _take_int_items(buf, final)
+        return _take_json_tuples(buf, final)
 
     def best_view(self):
         return _DiskMap(self, "best", self.hot_best)
@@ -260,11 +475,19 @@ class FrontierSpill:
         self.unique += 1
 
     def checkpoint(self, heaps: dict, entry_nodes, result) -> None:
-        for name, heap in heaps.items():
-            self.con.execute(
-                "INSERT OR REPLACE INTO blobs(k, v) VALUES (?, ?)",
-                (f"heap:{name}", _dump_heap(list(heap))),
-            )
+        for name, heap in list(heaps.items()):
+            if not isinstance(heap, PagedHeap):
+                held = heap
+                paged = PagedHeap(self, name, _HEAP_PAGE, disk=0)
+                heaps[name] = paged
+                paged.disk = self._ingest(name, held)
+                if paged.disk:
+                    paged._refresh_disk_min()
+                del held
+                heap = paged
+            heap.store_resident()
+            self.con.execute("DELETE FROM blobs WHERE k=?", (f"heap:{name}",))
+        self._set_meta("heap_store", "paged")
         blob = b"" if entry_nodes is None else entry_nodes.tobytes()
         self.con.execute(
             "INSERT OR REPLACE INTO blobs(k, v) VALUES (?, ?)",
@@ -287,14 +510,13 @@ class FrontierSpill:
         self.resumable = True
         self.checkpoint_expanded = int(result.expanded)
 
-    def load_heaps(self, names) -> tuple:
-        heaps = {}
-        for name in names:
-            row = self.con.execute(
-                "SELECT v FROM blobs WHERE k=?",
-                (f"heap:{name}",),
-            ).fetchone()
-            heaps[name] = _load_heap(bytes(row[0]) if row and row[0] is not None else b"I")
+    def load_heaps(self, names, page: int = _HEAP_PAGE) -> tuple:
+        page = max(1, int(page))
+        if self._meta("heap_store") != "paged":
+            self._migrate_blobs(names)
+            self._set_meta("heap_store", "paged")
+            self.con.commit()
+        heaps = {name: PagedHeap.open(self, name, page) for name in names}
         row = self.con.execute("SELECT v FROM blobs WHERE k='entry_nodes'").fetchone()
         entry = array.array("I")
         if row and row[0]:
@@ -460,3 +682,138 @@ class _DiskSet:
         for (key,) in self.spill.con.execute("SELECT ident FROM pruned"):
             if key not in yielded:
                 yield key
+
+
+class PagedHeap:
+    """Best-first lane heap with a bounded resident page and the rest on disk."""
+
+    def __init__(self, spill: FrontierSpill, lane: str, page: int, disk: int = 0):
+        self.spill = spill
+        self.lane = lane
+        self.page = max(1, int(page))
+        self.resident: list = []
+        self.disk = int(disk)
+        self._disk_min = None
+
+    @classmethod
+    def open(cls, spill: FrontierSpill, lane: str, page: int) -> "PagedHeap":
+        saved = spill._meta(f"heap_n:{lane}")
+        if saved is None:
+            count = spill.con.execute(
+                "SELECT COUNT(*) FROM heap_entry WHERE lane=?",
+                (lane,),
+            ).fetchone()
+            disk = int(count[0])
+        else:
+            disk = int(saved)
+        heap = cls(spill, lane, page, disk)
+        if disk:
+            heap._refresh_disk_min()
+        return heap
+
+    def push(self, item) -> None:
+        heapq.heappush(self.resident, item)
+        if len(self.resident) >= self.page * 2:
+            self._evict()
+
+    def pop(self):
+        self._fill()
+        if not self.resident:
+            raise IndexError("pop from an empty heap")
+        return heapq.heappop(self.resident)
+
+    def __len__(self) -> int:
+        return len(self.resident) + int(self.disk)
+
+    def __bool__(self) -> bool:
+        return bool(self.resident) or self.disk > 0
+
+    def __getitem__(self, index: int):
+        if index != 0:
+            raise IndexError(index)
+        self._fill()
+        if not self.resident:
+            raise IndexError("empty heap")
+        return self.resident[0]
+
+    def store_resident(self) -> None:
+        if self.resident:
+            self._write(list(self.resident))
+            self.resident = []
+        self.spill._set_meta(f"heap_n:{self.lane}", int(self.disk))
+
+    def _evict(self) -> None:
+        items = self.resident
+        items.sort()
+        keep = items[: self.page]
+        rest = items[self.page :]
+        self.resident = keep
+        heapq.heapify(self.resident)
+        self._write(rest)
+
+    def _fill(self) -> None:
+        if self.disk <= 0:
+            return
+        if self._disk_min is None:
+            self._refresh_disk_min()
+        if self.disk <= 0 or self._disk_min is None:
+            return
+        if self.resident and encode_item(self.resident[0])[1] <= self._disk_min:
+            return
+        pulled = self._take(self.page)
+        merged = list(self.resident) + pulled
+        merged.sort()
+        if len(merged) > self.page:
+            self._write(merged[self.page :])
+            merged = merged[: self.page]
+        self.resident = merged
+        heapq.heapify(self.resident)
+
+    def _refresh_disk_min(self) -> None:
+        row = self.spill.con.execute(
+            "SELECT ord FROM heap_entry WHERE lane=? ORDER BY ord LIMIT 1",
+            (self.lane,),
+        ).fetchone()
+        if row is None:
+            self.disk = 0
+            self._disk_min = None
+            return
+        self._disk_min = bytes(row[0])
+
+    def _take(self, limit: int) -> list:
+        rows = self.spill.con.execute(
+            "SELECT rowid, ord, kind FROM heap_entry WHERE lane=? ORDER BY ord, rowid LIMIT ?",
+            (self.lane, int(limit)),
+        ).fetchall()
+        if not rows:
+            self.disk = 0
+            self._disk_min = None
+            return []
+        self.spill.con.executemany(
+            "DELETE FROM heap_entry WHERE rowid=?",
+            ((int(row[0]),) for row in rows),
+        )
+        self.disk -= len(rows)
+        items = [decode_item(str(row[2]), bytes(row[1])) for row in rows]
+        self._refresh_disk_min()
+        return items
+
+    def _write(self, items) -> None:
+        if not items:
+            return
+        rows = []
+        smallest = self._disk_min
+        for item in items:
+            kind, raw = encode_item(item)
+            rows.append((self.lane, raw, kind))
+            if smallest is None or raw < smallest:
+                smallest = raw
+        self._insert(rows)
+        self.disk += len(rows)
+        self._disk_min = smallest
+
+    def _insert(self, rows) -> None:
+        self.spill.con.executemany(
+            "INSERT INTO heap_entry(lane, ord, kind) VALUES (?, ?, ?)",
+            rows,
+        )

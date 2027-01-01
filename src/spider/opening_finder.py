@@ -1,9 +1,10 @@
 """From-move-1 search that stops at the first complete game.
 
-A caller can resume the stored frontier after a memory stop. This is not
-the proof search in ``opening_search``. It does not load a replayed
-incumbent into the search, and a win is not a minimum. A later proof
-search keeps a cheaper replayed game as its ceiling.
+A caller can resume the stored frontier after a memory stop. The open
+heaps stay on disk with that frontier, so a resume does not load them
+all back into RAM. This is not the proof search in ``opening_search``.
+It does not load a replayed incumbent into the search, and a win is not
+a minimum. A later proof search keeps a cheaper replayed game as its ceiling.
 """
 
 from __future__ import annotations

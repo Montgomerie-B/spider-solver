@@ -216,6 +216,7 @@ def _run_finder(campaign, pipeline: dict) -> str:
         f"Searching deal {deal_id} from move 1 until a complete game is found. "
         "That game is not a minimum. The admissible remainder is not a prune. "
         "A memory, identity, or time stop stores the frontier and the same search continues. "
+        "Open states stay on disk. "
         "No stored game is used before that game."
     )
     stalls = 0
@@ -233,6 +234,11 @@ def _run_finder(campaign, pipeline: dict) -> str:
         if bool(settings.get("unlimited")):
             unique_cap = max(unique_cap, DISK_IDENTITY_CAP)
         stored = FrontierSpill.peek(spill)
+        if stored and stored.get("resumable") and not stored.get("paged"):
+            campaign.log(
+                "The stored frontier is being prepared so open states stay on disk. "
+                "This can take a while. It is the same search, not a found game."
+            )
         if (
             last_unique is not None
             and stored
@@ -298,7 +304,8 @@ def _run_finder(campaign, pipeline: dict) -> str:
         last_unique = unique
         campaign.log(
             f"The from-move-1 search hit {reason} at {unique} states. "
-            "The stored frontier continues. This is not a finished search, "
+            "The stored frontier continues. Open states stay on disk. "
+            "This is not a finished search, "
             "and no stored game is used yet."
         )
         if stalls >= 2:
@@ -306,6 +313,12 @@ def _run_finder(campaign, pipeline: dict) -> str:
                 "The from-move-1 search is waiting for memory before it continues. "
                 "No stored game is used yet."
             )
+            import gc
+
+            from spider.research_actions import release_unused_working_set
+
+            gc.collect()
+            release_unused_working_set()
             time.sleep(5)
             stalls = 0
 

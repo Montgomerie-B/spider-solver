@@ -24,6 +24,7 @@ from spider.packed_state import (
 from spider.research_actions import (
     apply_action,
     capture_state,
+    release_unused_working_set,
     restore_state,
     rss_mb,
     step_cost,
@@ -55,6 +56,9 @@ class SearchLimits:
     # when the working set crosses spill_rss_fraction of the RSS abort.
     spill_dir: Optional[str] = None
     spill_rss_fraction: float = 0.50
+    # Once the frontier is on disk, each lane keeps at most twice this many
+    # open-heap entries in RAM. The rest stay in the spill file.
+    heap_page: int = 8192
 
 
 @dataclass
@@ -141,6 +145,19 @@ class KernelResult:
             cur = rec.parent
         path.reverse()
         return path
+
+
+def _push_heap(heap, item) -> None:
+    if isinstance(heap, list):
+        heapq.heappush(heap, item)
+    else:
+        heap.push(item)
+
+
+def _pop_heap(heap):
+    if isinstance(heap, list):
+        return heapq.heappop(heap)
+    return heap.pop()
 
 
 def _store_and_identity(state: SpiderState, store_fn, identity_fn, compact: bool):
@@ -278,7 +295,7 @@ def run_search(
             seen_expand = spill.expand_view()
             pruned_identities = spill.pruned_view()
             result.nodes = nodes
-            loaded, entry_nodes = spill.load_heaps(names)
+            loaded, entry_nodes = spill.load_heaps(names, page=int(limits.heap_page))
             heaps = loaded
             counters = spill.load_counters()
             result.unique = int(counters["unique"])
@@ -298,6 +315,9 @@ def run_search(
                     if limits.proof_ceiling is None:
                         proof_box[0] = paid_box[0]
             resumed = True
+            import gc
+            gc.collect()
+            release_unused_working_set()
 
     def note_rss() -> bool:
         nonlocal peak, best_g, nodes, seen_expand, pruned_identities, spill
@@ -312,9 +332,11 @@ def run_search(
                     best_g, nodes, seen_expand, pruned_identities,
                 )
                 result.nodes = nodes
+                spill.page_heaps(heaps, limits.heap_page)
                 spill.checkpoint(heaps, entry_nodes, result)
                 import gc
                 gc.collect()
+                release_unused_working_set()
                 rss = rss_mb()
                 if rss is not None and (peak is None or rss > peak):
                     peak = rss
@@ -326,8 +348,8 @@ def run_search(
                 rss = rss_mb()
                 if rss is not None and (peak is None or rss > peak):
                     peak = rss
-        # Peak never falls on Windows. A spilled frontier is already on disk,
-        # so the abort follows the live working set and the same search continues.
+        # Peak never falls on Windows. Spilled nodes and open heaps stay on
+        # disk, so the abort follows the live working set.
         live = rss
         if spill is not None and spill.active:
             current = working_set_mb()
@@ -371,9 +393,9 @@ def run_search(
                 result.stop_reason = "frontier key limit"
                 return
             entry_nodes.append(node_i)
-            heapq.heappush(heaps[name], pack_lane_key(name, key, ticket))
+            _push_heap(heaps[name], pack_lane_key(name, key, ticket))
             return
-        heapq.heappush(heaps[name], (*key, seq, node_i))
+        _push_heap(heaps[name], (*key, seq, node_i))
         seq += 1
 
     def node_index(entry) -> int:
@@ -431,14 +453,21 @@ def run_search(
 
     lane_i = 0
     empty_streak = 0
+    used_resume_grace = False
     while empty_streak < len(names):
         now = time.perf_counter()
         if deadline is not None and now >= deadline:
             result.stop_reason = "time limit"
             break
+        # A resumed frontier was saved on this same sample. One hot reading
+        # is ignored so the paged heaps can expand instead of aborting with
+        # the unique count unchanged.
         if (result.expanded & 2047) == 0 and note_rss():
-            result.stop_reason = "rss abort"
-            break
+            if resumed and not used_resume_grace:
+                used_resume_grace = True
+            else:
+                result.stop_reason = "rss abort"
+                break
         name = names[lane_i % len(names)]
         lane_i += 1
         heap = heaps[name]
@@ -446,7 +475,7 @@ def run_search(
             empty_streak += 1
             continue
         result.lane_pops[name] += 1
-        rec_t = heapq.heappop(heap)
+        rec_t = _pop_heap(heap)
         node_i = node_index(rec_t)
         node = nodes[node_i]
         g = node.g

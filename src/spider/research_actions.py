@@ -203,6 +203,29 @@ def working_set_mb() -> Optional[float]:
     return measured[1]
 
 
+def release_unused_working_set() -> None:
+    """Ask Windows to drop pages this process has already freed.
+
+    ``rss_mb`` stays the peak. After a frontier spills, the abort follows
+    ``working_set_mb``, and freed heap pages otherwise stay charged.
+    """
+
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.GetCurrentProcess()
+        kernel32.SetProcessWorkingSetSize(
+            handle,
+            ctypes.c_size_t(-1),
+            ctypes.c_size_t(-1),
+        )
+    except (OSError, AttributeError):
+        return
+
+
 def _windows_memory_mb() -> Optional[tuple]:
     """Peak and current working set, in megabytes, or None off Windows."""
     try:
