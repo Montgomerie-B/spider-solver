@@ -133,6 +133,136 @@ def test_a_short_setup_comes_before_a_shuffle_or_a_deal():
     assert (3, 4, 1) not in options
 
 
+def test_lengthening_the_longest_run_stays_available_beside_a_turn():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _progress_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    columns = [
+        Column([card(3, "d")], [card(6, "d")]),
+        Column([], [card(7, "c")]),
+        Column([], [card(10, "s"), card(9, "s")]),
+        Column([], [card(8, "s")]),
+        Column([], [card(10, "d")]),
+        Column([], [card(9, "d")]),
+    ]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "h")]))
+    state = SpiderState(columns, [card(2, "c")] * 10)
+    options = _progress_options(state, 1)
+    assert (3, 2, 1) in options
+    assert (0, 1, 1) in options
+    assert (5, 4, 1) not in options
+    assert ("deal",) not in options
+
+
+def test_a_same_suit_join_is_played_when_nothing_can_turn():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _progress_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    columns = [
+        Column([], [card(10, "s"), card(9, "s")]),
+        Column([], [card(8, "h")]),
+        Column([], [card(10, "d")]),
+        Column([], [card(9, "d")]),
+    ]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "c")]))
+    state = SpiderState(columns, [card(2, "c")] * 10)
+    options = _progress_options(state, 1)
+    assert (3, 2, 1) in options
+    assert ("deal",) not in options
+
+
+def test_a_row_that_lands_on_nothing_is_not_dealt_while_a_move_remains():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _race_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    columns = [Column([], [card(6, "s")]), Column([], [card(5, "h")])]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "d")]))
+    state = SpiderState(columns, [card(2, "c")] * 10)
+    options = _race_options(state, 1)
+    assert (1, 0, 1) in options
+    assert ("deal",) not in options
+
+
+def test_a_connecting_row_is_dealt_when_nothing_else_builds():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _race_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    columns = [Column([], [card(6, "s")])]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "d")]))
+    stock = [card(5, "s")] + [card(13, "c")] * 9
+    state = SpiderState(columns, stock)
+    assert _race_options(state, 1) == [("deal",)]
+
+
+def test_a_buried_king_is_freed_before_a_cosmetic_join():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _progress_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    clubs = [card(rank, "c") for rank in range(12, 0, -1)]
+    columns = [
+        Column([], clubs),
+        Column([card(13, "c")], [card(9, "d"), card(10, "h"), card(11, "s")]),
+        Column([], [card(12, "d")]),
+        Column([], [card(11, "c")]),
+        Column([], [card(10, "s")]),
+        Column([], [card(6, "d")]),
+        Column([], [card(5, "d")]),
+    ]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "h")]))
+    state = SpiderState(columns, [])
+    options = _progress_options(state, 1)
+    assert (1, 2, 1) in options
+    assert (6, 5, 1) not in options
+
+
+def test_an_ace_run_uncovers_the_next_higher_card_not_the_king():
+    from spider.cards import Card
+    from spider.engine import Column, SpiderState
+    from spider.opening_racer import _progress_options
+
+    def card(rank: int, suit: str) -> Card:
+        return Card(suit, rank)
+
+    spades = [card(rank, "s") for rank in range(11, 0, -1)]
+    columns = [
+        Column([], spades),
+        Column([], [card(12, "s"), card(7, "d")]),
+        Column([], [card(8, "c")]),
+        Column([], [card(5, "h")]),
+        Column([], [card(4, "d")]),
+    ]
+    while len(columns) < 10:
+        columns.append(Column([], [card(13, "h")]))
+    state = SpiderState(columns, [])
+    options = _progress_options(state, 1)
+    assert options == [(1, 2, 1)]
+
+
 def test_racer_source_does_not_read_a_stored_game_or_the_remainder():
     import spider.opening_racer as racer
     import spider.opening_search as opening_search

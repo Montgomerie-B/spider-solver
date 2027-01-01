@@ -217,7 +217,9 @@ def _race_progress(campaign):
             "Racing for a first game from move 1. "
             f"Tried {int(snapshot.nodes)} positions, depth {int(snapshot.depth)}, "
             f"cost {int(snapshot.g)}, face-down {int(snapshot.face_down)}, "
-            f"foundations {int(snapshot.foundations)}. "
+            f"longest run {int(snapshot.longest_run)}, "
+            f"foundations {int(snapshot.foundations)}, "
+            f"stock {int(snapshot.stock)}. "
             "No game yet. No stored game is in this search.",
             persist=False,
         )
@@ -372,7 +374,8 @@ def _run_finder(campaign, pipeline: dict) -> str:
             )
             continue
         campaign.log(
-            "The race used its position budget without a game. "
+            "The race stopped without a game. No further suit build or turn "
+            "was visible inside its limit, or the position budget was used. "
             "The best-first search takes the next attempt. "
             "Open states stay on disk. This is not a found game."
         )
