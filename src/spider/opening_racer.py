@@ -5,11 +5,15 @@ Lengthening the longest same-suit run comes ahead of uncovering another
 card, because a peel that never builds a run cannot finish the deal.
 A move that turns a card is still played, and so is the one setup move
 that makes a turn legal. A same-suit join that does not lengthen the
-longest run is played only when the card that run needs is not sitting
-under another column. The move that starts to uncover that card is
-played instead, and it does not break the longest run or land on it.
-One deal is played
-when the row lands on at least one card and no build or turn remains.
+longest run is played when it builds a run of three or more, and also
+when the card a built run needs is not buried. Uncovering that card is
+played only when the move exposes it, turns its column, or leaves a
+card that can itself move. A run of four or more that is sitting under
+a shorter foreign pile is uncovered before that pile is built on.
+When a run of eight or more is covered and its home is covered too,
+the card on that home is moved first, so a shorter pile does not take it.
+One deal is played when the row continues a suit, or brings a card a
+built run is waiting for, and no build or turn remains.
 A row that lands on nothing is left in the stock while a tableau move
 remains. A second deal waits for a tableau move. The band keeps lines
 that lengthen a run and lines that uncover cards. A repeated position
@@ -180,26 +184,67 @@ def _joined_run(state: SpiderState, src: int, dst: int, k: int) -> int:
     return length
 
 
+def _longest_gap(state: SpiderState) -> int:
+    """Cards covering the nearest card that would lengthen the longest run.
+
+    Runs shorter than 8 do not steer the band. Zero means that card is already
+    the top of its column. A missing card that is not on the tableau sorts
+    behind one that is.
+    """
+
+    longest = _max_run(state)
+    if longest < 8:
+        return 0
+    best: Optional[int] = None
+    for column in state.columns:
+        face = column.face_up
+        if _top_run(face) != longest or not face:
+            continue
+        top = face[-1]
+        bottom = top.rank + longest - 1
+        wanted = []
+        if top.rank > 1:
+            wanted.append(top.rank - 1)
+        if bottom < 13:
+            wanted.append(bottom + 1)
+        for rank in wanted:
+            for other in state.columns:
+                above = _cards_above(other, top.suit, rank)
+                if above is None:
+                    continue
+                if best is None or above < best:
+                    best = above
+    if best is None:
+        return 8
+    return best
+
+
 def _band_key(state: SpiderState, g: int, sequence: int) -> Tuple[int, ...]:
-    """Lower is better. A removed suit outranks a longer run, which outranks a peel."""
+    """Lower is better. A longer run outranks a removed suit.
+
+    Once a run reaches 8, freeing the card that lengthens it outranks an
+    extra bond. A completion is still the only move when it is legal, so
+    taking the suit does not have to outrank the run it replaces.
+    """
 
     return (
-        -len(state.foundations),
         -_max_run(state),
+        _longest_gap(state),
+        -len(state.foundations),
         face_down_count(state),
         -_bonds(state),
-        -len(state.stock),
         int(g),
         int(sequence),
     )
 
 
 def _dig_key(state: SpiderState, g: int, sequence: int) -> Tuple[int, ...]:
-    """Lower is better. Uncovering stays alive when the long run is stuck."""
+    """Lower is better. A removed suit stays in the band beside the long run."""
 
     return (
-        face_down_count(state),
         -len(state.foundations),
+        _longest_gap(state),
+        face_down_count(state),
         -_bonds(state),
         -len(state.stock),
         int(g),
@@ -207,16 +252,42 @@ def _dig_key(state: SpiderState, g: int, sequence: int) -> Tuple[int, ...]:
     )
 
 
+def _needed_on_tableau(state: SpiderState) -> bool:
+    """True when a card that would lengthen a run is already on the tableau."""
+
+    for suit, rank in _missing_cards(state):
+        for column in state.columns:
+            if _cards_above(column, suit, rank) is not None:
+                return True
+    return False
+
+
 def _deal_connects(state: SpiderState) -> bool:
-    """True when the next row places a card directly under its rank."""
+    """True when the next row is worth dealing.
+
+    A same-suit landing is enough, and so is a card a built run is waiting
+    for. A mixed landing waits while that card is still on the tableau.
+    """
 
     if len(state.stock) < 10:
         return False
+    same = False
+    mixed = False
     for index, card in enumerate(state.stock[-10:]):
         top = state.columns[index].top()
-        if top is not None and top.rank == card.rank + 1:
-            return True
-    return False
+        if top is None or top.rank != card.rank + 1:
+            continue
+        if top.suit == card.suit:
+            same = True
+        else:
+            mixed = True
+    missing = set(_missing_cards(state))
+    brings_needed = any((card.suit, card.rank) in missing for card in state.stock[-10:])
+    if same or brings_needed:
+        return True
+    if not mixed or _needed_on_tableau(state):
+        return False
+    return True
 
 
 def _race_options(state: SpiderState, depth: int) -> List[Action]:
@@ -281,17 +352,15 @@ def _missing_cards(state: SpiderState) -> List[Tuple[str, int]]:
     card. A king is already the high end.
     """
 
-    longest = _max_run(state)
-    if longest < 4:
-        return []
     missing: List[Tuple[str, int]] = []
     seen = set()
     for column in state.columns:
         face = column.face_up
-        if not face or _top_run(face) != longest:
+        length = _top_run(face)
+        if length < 4:
             continue
         top = face[-1]
-        bottom = top.rank + longest - 1
+        bottom = top.rank + length - 1
         ranks = []
         if top.rank > 1:
             ranks.append(top.rank - 1)
@@ -319,19 +388,58 @@ def _cards_above(column, suit: str, rank: int) -> Optional[int]:
     return None
 
 
+def _cover_depth(face_up) -> int:
+    """Cards sitting on a longer same-suit run, when those cards do not extend it."""
+
+    top_len = _top_run(face_up)
+    if top_len <= 0 or top_len >= len(face_up):
+        return 0
+    buried = _top_run(face_up[:-top_len])
+    if buried < 4 or top_len >= buried:
+        return 0
+    return top_len
+
+
+def _protected_columns(state: SpiderState) -> set:
+    return {
+        index
+        for index, column in enumerate(state.columns)
+        if _top_run(column.face_up) >= 4
+    }
+
+
+def _peel_continues(state: SpiderState, src: int, action: Action, above: int) -> bool:
+    """True when this peel exposes the target, turns the column, or can be followed."""
+
+    face_len = len(state.columns[src].face_up)
+    _src, _dst, k = action
+    if above < face_len and k == above:
+        return True
+    if above >= face_len and k == face_len:
+        return True
+    child = state.clone()
+    apply_action(child, action)
+    for nxt in all_legal_actions(child):
+        if len(nxt) != 3 or nxt[0] != src or _pure_undo(child, nxt):
+            continue
+        if _splits_run(child, src, nxt[2]) and _top_run(child.columns[src].face_up) >= 4:
+            continue
+        return True
+    return False
+
+
 def _clear_buried(state: SpiderState, src: int, above: int) -> Optional[Action]:
-    """Move cards off ``src`` without breaking the longest run or covering it."""
+    """Move cards off ``src`` only when that actually approaches the buried card.
+
+    A shorter stack that leaves a card with nowhere to go is not a peel.
+    Splitting a run of four or more is not a peel either.
+    """
 
     face_len = len(state.columns[src].face_up)
     limit = face_len if above >= face_len else above
     if limit <= 0:
         return None
-    longest = _max_run(state)
-    protect = {
-        index
-        for index, column in enumerate(state.columns)
-        if longest > 1 and _top_run(column.face_up) == longest
-    }
+    protect = _protected_columns(state)
     chosen: Optional[Action] = None
     for action in all_legal_actions(state):
         if len(action) != 3 or action[0] != src:
@@ -339,29 +447,68 @@ def _clear_buried(state: SpiderState, src: int, above: int) -> Optional[Action]:
         _src, dst, k = action
         if k > limit or dst in protect or _head_splits_longest(state, action):
             continue
+        if _splits_run(state, src, k) and _top_run(state.columns[src].face_up) >= 4:
+            continue
+        if not _peel_continues(state, src, action, above):
+            continue
         if chosen is None or k > chosen[2]:
             chosen = action
     return chosen
 
 
-def _uncover_needed(state: SpiderState) -> List[Action]:
-    """First move toward the buried card the longest run is waiting for."""
+def _peel_covered_runs(state: SpiderState) -> List[Action]:
+    """Lift a foreign pile off a longer same-suit run."""
 
-    best: Optional[Tuple[int, Action]] = None
+    protect = _protected_columns(state)
+    peels: List[Action] = []
+    for src, column in enumerate(state.columns):
+        cover = _cover_depth(column.face_up)
+        if cover <= 0:
+            continue
+        chosen: Optional[Action] = None
+        for action in all_legal_actions(state):
+            if len(action) != 3 or action[0] != src or _pure_undo(state, action):
+                continue
+            _src, dst, k = action
+            if k > cover or dst in protect or _head_splits_longest(state, action):
+                continue
+            if chosen is None or k > chosen[2]:
+                chosen = action
+        if chosen is not None:
+            peels.append(chosen)
+    return peels
+
+
+def _uncover_needed(state: SpiderState) -> List[Action]:
+    """First move toward the buried card a built run is waiting for.
+
+    The shallowest buried card wins. A longer run wins a tie, so a suit
+    that is nearly finished is not passed over for an equally close card.
+    """
+
+    runs: List[Tuple[int, str]] = []
+    for column in state.columns:
+        face = column.face_up
+        length = _top_run(face)
+        if length >= 4 and face:
+            runs.append((length, face[-1].suit))
+    best: Optional[Tuple[int, int, Action]] = None
     for suit, rank in _missing_cards(state):
+        run_len = max((length for length, run_suit in runs if run_suit == suit), default=0)
         for src, column in enumerate(state.columns):
             above = _cards_above(column, suit, rank)
             if above is None or above <= 0:
                 continue
-            if best is not None and above >= best[0]:
-                continue
             move = _clear_buried(state, src, above)
             if move is None:
                 continue
-            best = (above, move)
+            rank_key = (above, -run_len)
+            if best is not None and rank_key >= (best[0], best[1]):
+                continue
+            best = (above, -run_len, move)
     if best is None:
         return []
-    return [best[1]]
+    return [best[2]]
 
 
 def _sequence_heads(state: SpiderState, depth: int) -> List[Action]:
@@ -428,15 +575,139 @@ def _sequence_heads(state: SpiderState, depth: int) -> List[Action]:
     return ordinary or splits
 
 
+def _shallowest_rank(column, rank: int) -> Optional[int]:
+    """Cards covering the nearest card of this rank. Zero means it is the top."""
+
+    face = column.face_up
+    for offset, card in enumerate(reversed(face)):
+        if card.rank == rank:
+            return offset
+    for offset, card in enumerate(reversed(column.face_down)):
+        if card.rank == rank:
+            return len(face) + offset
+    return None
+
+
+def _inside_its_run(column, above: int) -> bool:
+    """True when the card above this one continues the same suit."""
+
+    face = column.face_up
+    if above <= 0 or above >= len(face):
+        return False
+    index = len(face) - 1 - above
+    card = face[index]
+    cover = face[index + 1]
+    return cover.suit == card.suit and cover.rank + 1 == card.rank
+
+
+def _expose_exactly(
+    state: SpiderState,
+    src: int,
+    above: int,
+    banned_dst: set,
+) -> Optional[Action]:
+    """Move exactly the cards that cover one buried card."""
+
+    face = state.columns[src].face_up
+    face_len = len(face)
+    if above <= 0:
+        return None
+    limit = face_len if above >= face_len else above
+    protect = _protected_columns(state)
+    chosen: Optional[Action] = None
+    chosen_join = -1
+    for action in all_legal_actions(state):
+        if len(action) != 3 or action[0] != src or _pure_undo(state, action):
+            continue
+        _src, dst, k = action
+        if k != limit or dst in banned_dst or dst in protect:
+            continue
+        if _head_splits_longest(state, action):
+            continue
+        if _splits_run(state, src, k) and _top_run(face) >= 4:
+            continue
+        joined = _joined_run(state, src, dst, k)
+        if chosen is None or joined > chosen_join:
+            chosen = action
+            chosen_join = joined
+    return chosen
+
+
+def _approach_home(state: SpiderState, rank: int, banned: set, depth: int) -> List[Action]:
+    """First move that uncovers a card of ``rank`` without splitting a built run.
+
+    An exposed card of that rank needs nothing. A card sitting inside its
+    own run is left there. Otherwise the cards covering the shallowest
+    copy are moved. When those cards cannot move, the card covering their
+    home is moved first.
+    """
+
+    if depth <= 0 or rank < 1 or rank > 13:
+        return []
+    homes: List[Tuple[int, int]] = []
+    exposed = False
+    for index, column in enumerate(state.columns):
+        if index in banned:
+            continue
+        above = _shallowest_rank(column, rank)
+        if above is None or _inside_its_run(column, above):
+            continue
+        if above == 0:
+            exposed = True
+            continue
+        homes.append((above, index))
+    if exposed:
+        return []
+    homes.sort()
+    for above, index in homes:
+        move = _expose_exactly(state, index, above, banned)
+        if move is not None:
+            return [move]
+        face = state.columns[index].face_up
+        if not face or face[-1].rank >= 13:
+            continue
+        nested = _approach_home(state, face[-1].rank + 1, banned | {index}, depth - 1)
+        if nested:
+            return nested
+    return []
+
+
+def _rescue_buried_run(state: SpiderState) -> List[Action]:
+    """Lift the card on the longest buried run before a shorter pile takes its home.
+
+    Runs shorter than 8 stay with the ordinary peel. A king has no higher
+    card, so it is left to that peel as well.
+    """
+
+    target: Optional[Tuple[int, int]] = None
+    for src, column in enumerate(state.columns):
+        face = column.face_up
+        cover = _cover_depth(face)
+        if cover <= 0 or not face:
+            continue
+        buried = _top_run(face[:-cover])
+        if buried < 8:
+            continue
+        if target is None or buried > target[0]:
+            target = (buried, src)
+    if target is None:
+        return []
+    cover_card = state.columns[target[1]].face_up[-1]
+    if cover_card.rank >= 13:
+        return []
+    return _approach_home(state, cover_card.rank + 1, {target[1]}, 4)
+
+
 def _progress_options(state: SpiderState, depth: int) -> List[Action]:
     """Moves that build a suit, turn a card, or set one of those up.
 
-    A finished suit is taken immediately. A join that makes the longest
-    same-suit run longer is kept together with any turn, so the band can
-    follow the run instead of peeling the board bare. A join that does
-    not lengthen that run is played only when the card that run needs is
-    not buried. A deal is last, and only when the row it
-    places makes a turn or a completion legal.
+    A finished suit is taken immediately. A card covering a run of eight
+    or more is freed before any shorter pile takes the spot that would
+    receive it. A join that makes the longest same-suit run longer is
+    kept together with any turn, so the band can follow the run instead
+    of peeling the board bare. A join that does not lengthen that run is
+    played only when the card that run needs is not buried. A deal is
+    last, and only when the row it places makes a turn or a completion legal.
     """
 
     legal = [action for action in all_legal_actions(state) if not _pure_undo(state, action)]
@@ -447,9 +718,14 @@ def _progress_options(state: SpiderState, depth: int) -> List[Action]:
     ]
     if completing:
         return completing
+    rescue = _rescue_buried_run(state)
+    if rescue:
+        return rescue
+    peels = _peel_covered_runs(state)
 
     longest = _max_run(state)
     extending: List[Action] = []
+    building: List[Action] = []
     turns: List[Action] = []
     joins: List[Action] = []
     for action in legal:
@@ -464,6 +740,8 @@ def _progress_options(state: SpiderState, depth: int) -> List[Action]:
         if built <= 0:
             continue
         joins.append(action)
+        if built >= 3:
+            building.append(action)
         if built > longest:
             extending.append(action)
 
@@ -479,10 +757,10 @@ def _progress_options(state: SpiderState, depth: int) -> List[Action]:
             if useful:
                 enabled.append(action)
 
-    if extending or turns or enabled:
+    if peels or extending or building or turns or enabled:
         chosen: List[Action] = []
         seen_actions = set()
-        for action in extending + turns + enabled:
+        for action in peels + extending + building + turns + enabled:
             if action in seen_actions:
                 continue
             seen_actions.add(action)
